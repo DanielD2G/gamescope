@@ -14,6 +14,7 @@
 #include "Utils/WaylandScaling.h"
 #include "droiddeck_frame_trace.hpp"
 #include "output_image_pick.hpp"
+#include "slow_direct.hpp"
 
 #include <fcntl.h>
 #include <mutex>
@@ -132,6 +133,9 @@ namespace gamescope
     gamescope::ConVar<bool> cv_wayland_mouse_warp_without_keyboard_focus( "wayland_mouse_warp_without_keyboard_focus", true, "Should we only forward mouse warps to the app when we have keyboard focus?" );
     gamescope::ConVar<bool> cv_wayland_mouse_relmotion_without_keyboard_focus( "wayland_mouse_relmotion_without_keyboard_focus", false, "Should we only forward mouse relative motion to the app when we have keyboard focus?" );
     gamescope::ConVar<bool> cv_wayland_use_modifiers( "wayland_use_modifiers", true, "Use DMA-BUF modifiers?" );
+    static std::atomic<int> s_slowDirectMode{ 0 };
+    gamescope::ConVar<int> cv_wayland_slow_direct( "wayland_slow_direct", 0, "Forward slow fullscreen clients on early-release hosts. 0: off, 1: observe, 2: adaptive.",
+        []( gamescope::ConVar<int> &var ) { s_slowDirectMode.store( int( var ), std::memory_order_relaxed ); } );
     gamescope::ConVar<int> cv_wayland_overlay_planes( "wayland_overlay_planes", -1, "How many planes above the base one the host shows without composing them itself; more are composited here into one. -1 for no limit." );
 
     gamescope::ConVar<float> cv_wayland_hdr10_saturation_scale( "wayland_hdr10_saturation_scale", 1.0, "Saturation scale for HDR10 content by gamut expansion. 1.0 - 1.2 is a good range to play with." );
@@ -492,6 +496,9 @@ namespace gamescope
 
         // One backing plane plus every layer steamcompmgr can hand us.
         CWaylandPlane m_Planes[k_nMaxLayers + 1];
+        SlowDirect m_slowDirect;
+        int m_lastMode = 0;
+        unsigned m_samples = 0, m_early = 0, m_single = 0, m_native = 0, m_eligible = 0, m_forwarded = 0;
         bool m_bVisible = true;
         std::atomic<bool> m_bDesiredFullscreenState = { false };
 
@@ -1208,6 +1215,7 @@ namespace gamescope
 
         if ( !m_bVisible )
         {
+            m_slowDirect = {};
             for ( CWaylandPlane &plane : m_Planes )
                 plane.Present( nullptr );
         }
@@ -1221,9 +1229,6 @@ namespace gamescope
                                                eLayer0Filter == GamescopeUpscaleFilter::PIXEL ) && !bLayer0ScreenSize;
 
             bNeedsFullComposite |= cv_composite_force;
-            // A forwarded buffer would stay out of its client's hands until scanout ends, which caps a
-            // three-image client at two thirds of the refresh rate. Our own output images are reused at latch.
-            bNeedsFullComposite |= m_pBackend->HostReleasesBeforeScanout();
             bNeedsFullComposite |= cv_wayland_overlay_planes >= 0 && pFrameInfo->layers.count() > 1 + cv_wayland_overlay_planes;
             bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
             bNeedsFullComposite |= pFrameInfo->useNISLayer0;
@@ -1241,6 +1246,46 @@ namespace gamescope
                 bNeedsFullComposite |= ColorspaceIsHDR( pFrameInfo->layers.get( 0 ).colorspace );
 
             bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
+
+            const bool early = m_pBackend->HostReleasesBeforeScanout();
+            bool forward = false;
+            const int mode = s_slowDirectMode.load( std::memory_order_relaxed );
+            if ( mode != m_lastMode )
+            {
+                m_lastMode = mode;
+                m_slowDirect = {};
+                m_samples = m_early = m_single = m_native = m_eligible = m_forwarded = 0;
+                xdg_log.infof( "DD_SLOW_DIRECT mode=%d start", mode );
+            }
+            if ( mode == 1 || mode == 2 )
+            {
+                const auto &layer = pFrameInfo->layers.get( 0 );
+                const bool single = pFrameInfo->layers.count() == 1;
+                const bool native = single && layer.tex && layer.isScreenSize() &&
+                    layer.tex->width() == g_nOutputWidth && layer.tex->height() == g_nOutputHeight &&
+                    layer.offset.x == 0 && layer.offset.y == 0 && layer.opacity == 1.0f && layer.zpos == g_zposBase;
+                const bool eligible = native && !bNeedsFullComposite && !g_bOutputHDREnabled &&
+                    !ColorspaceIsHDR( layer.colorspace ) && !layer.ctm && layer.tex->GetBackendFb();
+                if ( m_slowDirect.Update( early && eligible, g_nOutputRefresh, get_time_in_nanos() ) && mode == 2 )
+                {
+                    auto *fb = static_cast<CWaylandFb *>( layer.tex->GetBackendFb()->EnsureImported() );
+                    forward = fb && fb->ShowsClientBuffer() && fb->GetHostBuffer();
+                }
+                m_early += early;
+                m_single += single;
+                m_native += native;
+                m_eligible += eligible;
+                m_forwarded += forward;
+                if ( ++m_samples == 90 )
+                {
+                    xdg_log.infof( "DD_SLOW_DIRECT mode=%d refresh=%d early=%u single=%u native=%u eligible=%u forwarded=%u layers=%d alpha=%d",
+                        mode, g_nOutputRefresh, m_early, m_single, m_native, m_eligible, m_forwarded, int( pFrameInfo->layers.count() ), int( layer.hasAlpha() ) );
+                    m_samples = m_early = m_single = m_native = m_eligible = m_forwarded = 0;
+                }
+            }
+            else
+                m_slowDirect = {};
+            bNeedsFullComposite |= early && !forward;
 
             if ( !bNeedsFullComposite )
             {
@@ -2186,6 +2231,11 @@ namespace gamescope
 
     bool CWaylandBackend::Init()
     {
+        // Startup scripts write the ConVar storage directly, without calling SetValue.
+        cv_wayland_slow_direct.RunCallback();
+        if ( const int mode = s_slowDirectMode.load( std::memory_order_relaxed ) )
+            xdg_log.infof( "DD_SLOW_DIRECT startup=%d", mode );
+
         g_nOutputWidth = g_nPreferredOutputWidth;
         g_nOutputHeight = g_nPreferredOutputHeight;
         g_nOutputRefresh = g_nNestedRefresh;
