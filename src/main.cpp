@@ -33,6 +33,7 @@
 #include "Utils/Process.h"
 #include "Utils/TempFiles.h"
 #include "Utils/Version.h"
+#include "droiddeck_frame_trace.hpp"
 
 #include "backends.h"
 #include "refresh_rate.h"
@@ -73,6 +74,7 @@ const struct option *gamescope_options = (struct option[]){
 	{ "rt", no_argument, nullptr, 0 },
 	{ "prefer-vk-device", required_argument, 0 },
 	{ "expose-wayland", no_argument, 0 },
+	{ "follow-game-window-mode", no_argument, 0 },
 	{ "mouse-sensitivity", required_argument, nullptr, 's' },
 	{ "mangoapp", no_argument, nullptr, 0 },
 	{ "adaptive-sync", no_argument, nullptr, 0 },
@@ -700,6 +702,7 @@ static void UpdateCompatEnvVars()
 int g_nPreferredOutputWidth = 0;
 int g_nPreferredOutputHeight = 0;
 bool g_bExposeWayland = false;
+bool g_bFollowGameWindowMode = false;
 const char *g_sOutputName = nullptr;
 bool g_bDebugLayers = false;
 bool g_bForceDisableColorMgmt = false;
@@ -716,6 +719,7 @@ int main(int argc, char **argv)
 {
 	g_argc = argc;
 	g_argv = argv;
+	droiddeck::frame_trace::Start();
 
 	// Force disable this horrible broken layer.
 	setenv("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1", 1);
@@ -838,6 +842,8 @@ int main(int argc, char **argv)
 					cv_adaptive_sync = true;
 				} else if (strcmp(opt_name, "expose-wayland") == 0) {
 					g_bExposeWayland = true;
+				} else if (strcmp(opt_name, "follow-game-window-mode") == 0) {
+					g_bFollowGameWindowMode = true;
 				} else if (strcmp(opt_name, "backend") == 0) {
 					eCurrentBackend = parse_backend_name( optarg );
 				} else if (strcmp(opt_name, "cursor-scale-height") == 0) {

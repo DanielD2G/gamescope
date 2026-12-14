@@ -87,12 +87,15 @@ struct xwayland_ctx_t final : public gamescope::IWaitable
 	Window			ourWindow;
 
 	focus_t 		focus;
+	int nFitRestoreWidth = 0;
+	int nFitRestoreHeight = 0;
+	bool bFitPending = false;
 	Window 			currentKeyboardFocusWindow;
 	Window			focusControlWindow;
 
 	std::unique_ptr<MouseCursor> cursor;
 
-	CommitDoneList_t doneCommits;
+	std::shared_ptr<CommitDoneList_t> doneCommits = std::make_shared<CommitDoneList_t>();
 
 	double accum_x = 0.0;
 	double accum_y = 0.0;
@@ -125,6 +128,7 @@ struct xwayland_ctx_t final : public gamescope::IWaitable
 		Atom winNormalAtom;
 		Atom sizeHintsAtom;
 		Atom netWMStateFullscreenAtom;
+		Atom motifWMHintsAtom;
 		Atom netActiveWindowAtom;
 		Atom netWMStateAtom;
 		Atom WMTransientForAtom;
@@ -228,6 +232,7 @@ struct xwayland_ctx_t final : public gamescope::IWaitable
 		Atom gamescopeHDRTonemapOperator;
 
 		Atom gamescopeForceWindowsFullscreen;
+		Atom gamescopeRestoreFocusWindow;
 
 		Atom gamescopeColorLut3DOverride;
 		Atom gamescopeColorShaperLutOverride;

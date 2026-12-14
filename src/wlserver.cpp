@@ -1,3 +1,4 @@
+#include <cmath>
 #include <xkbcommon/xkbcommon-keysyms.h>
 #define _GNU_SOURCE 1
 
@@ -22,6 +23,7 @@
 #include "WaylandServer/Reshade.h"
 #include "WaylandServer/GamescopeActionBinding.h"
 #include "WaylandServer/GamescopeLimiter.h"
+#include "droiddeck_frame_trace.hpp"
 
 #include "wlr_begin.hpp"
 #include <wlr/backend.h>
@@ -55,6 +57,7 @@
 #include "gamescope-private-protocol.h"
 #include "gamescope-swapchain-protocol.h"
 #include "presentation-time-protocol.h"
+#include "droiddeck-game-frame-acquire-v1-protocol.h"
 
 #include "wlserver.hpp"
 #include "hdmi.h"
@@ -98,6 +101,8 @@ struct wlserver_content_override {
 	uint32_t x11_window;
 	struct wl_listener surface_destroy_listener;
 	struct wl_resource *gamescope_swapchain;
+	uint32_t requested_window;
+	uint64_t ulCheckedNs;
 };
 
 std::mutex g_wlserver_xdg_shell_windows_lock;
@@ -132,7 +137,8 @@ std::vector<ResListEntry_t>& gamescope_xwayland_server_t::retrieve_commits()
 
 gamescope::ConVar<bool> cv_drm_debug_syncobj_force_wait_on_commit( "drm_debug_syncobj_force_wait_on_commit", false, "Force a wait on DRM sync objects before committing buffers" );
 
-ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
+ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf,
+	std::shared_ptr<droiddeck::ProducerFence> pProducerFence )
 {
 	auto wl_surf = get_wl_surface_info( surf );
 
@@ -164,7 +170,8 @@ ResListEntry_t PrepareCommit( struct wlr_surface *surf, struct wlr_buffer *buf )
 		wl_surf->present_id,
 		wl_surf->desired_present_time,
 		std::move( pAcquirePoint ),
-		std::move( pReleasePoint )
+		std::move( pReleasePoint ),
+		bExplicitSync ? nullptr : std::move( pProducerFence )
 	};
 	wl_surf->present_id = std::nullopt;
 	wl_surf->desired_present_time = 0;
@@ -203,6 +210,21 @@ void wlserver_xdg_commit( ResListEntry_t entry )
 }
 
 void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
+	if ( wlr_surface->role && strcmp( wlr_surface->role->name, "wl_pointer-cursor" ) == 0 )
+		return;
+
+	droiddeck::frame_trace::Record( droiddeck::frame_trace::Event::SurfaceCommit );
+	droiddeck::frame_trace::Record(
+		( wlr_surface->current.committed & WLR_SURFACE_STATE_BUFFER )
+			? droiddeck::frame_trace::Event::SurfaceCommitBuffer
+			: droiddeck::frame_trace::Event::SurfaceCommitNoBuffer );
+
+	// Capture state before the existing damage/attach flags are reset.
+	const bool bAttached = wlr_surface->current.committed & WLR_SURFACE_STATE_BUFFER;
+	auto &proofs = get_wl_surface_info(wlr_surface)->committedProducerFences;
+	auto proof = proofs.extract(wlr_surface->current.seq);
+	auto pProducerFence = proof.empty() ? nullptr : proof.mapped().Consume(
+		bAttached, wlr_surface->current.seq, wlr_surface->current.buffer );
 	wlr_surface->current.committed = 0;
 
 	wlserver_x11_surface_info *wlserver_x11_surface_info = get_wl_surface_info(wlr_surface)->x11_surface;
@@ -236,7 +258,14 @@ void xwayland_surface_commit(struct wlr_surface *wlr_surface) {
 
 	gpuvis_trace_printf( "xwayland_surface_commit wlr_surface %p", wlr_surface );
 
-	ResListEntry_t entry = PrepareCommit( wlr_surface, buf );
+	// A texture may still designate older storage after a rejected/no-op import.
+	if ( pProducerFence )
+	{
+		struct wlr_dmabuf_attributes dmabuf{};
+		if ( wlr_surface->current.buffer != buf || !wlr_buffer_get_dmabuf(buf, &dmabuf) )
+			pProducerFence.reset();
+	}
+	ResListEntry_t entry = PrepareCommit( wlr_surface, buf, std::move(pProducerFence) );
 
 	if (wlserver_x11_surface_info)
 	{
@@ -340,6 +369,8 @@ static void wlserver_perform_rel_pointer_motion(double unaccel_dx, double unacce
 {
 	assert( wlserver_is_lock_held() );
 
+	wlserver.flSentDX += unaccel_dx;
+	wlserver.flSentDY += unaccel_dy;
 	wlr_relative_pointer_manager_v1_send_relative_motion( wlserver.relative_pointer_manager, wlserver.wlr.seat, 0, unaccel_dx, unaccel_dy, unaccel_dx, unaccel_dy );
 }
 
@@ -597,6 +628,31 @@ wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf)
 	return reinterpret_cast<wlserver_wl_surface_info *>(wlr_surf->data);
 }
 
+// This wlroots signal runs with its own pending.buffer lock, after the
+// pending object has been resolved and before the commit is applied or cached.
+static bool producer_fence_protocol_active();
+
+static void handle_producer_fence_client_commit(wl_listener *listener, void *)
+{
+	wlserver_wl_surface_info *info = wl_container_of(listener, info, producerFenceClientCommit);
+	wlr_surface *surface = info->wlr;
+	info->producerPendingAttachment = nullptr;
+	auto proof = std::exchange(info->producerFence, {});
+	if (!proof.fence || !surface->pending.buffer || proof.sequence != surface->pending.seq ||
+		!(surface->pending.committed & WLR_SURFACE_STATE_BUFFER))
+		return;
+	struct wlr_dmabuf_attributes dmabuf{};
+	if (!wlr_buffer_get_dmabuf(surface->pending.buffer, &dmabuf) ||
+		info->committedProducerFences.size() >= 64 ||
+		info->committedProducerFences.contains(proof.sequence))
+	{
+		wlr_surface_reject_pending(surface, surface->resource, 0, "invalid or excessive producer fence commits");
+		return;
+	}
+	proof.buffer = surface->pending.buffer; // Borrowed from the state lock, no extra release path.
+	info->committedProducerFences.emplace(proof.sequence, std::move(proof));
+}
+
 static void handle_wl_surface_commit( struct wl_listener *l, void *data )
 {
 	wlserver_wl_surface_info *surf = wl_container_of( l, surf, commit );
@@ -692,6 +748,7 @@ static void handle_wl_surface_destroy( struct wl_listener *l, void *data )
 	}
 
 	wl_list_remove( &surf->commit.link );
+	wl_list_remove(&surf->producerFenceClientCommit.link);
 	wl_list_remove( &surf->destroy.link );
 
 	delete surf;
@@ -710,6 +767,12 @@ static void wlserver_new_surface(struct wl_listener *l, void *data)
 
 	wl_surface_info->commit.notify = handle_wl_surface_commit;
 	wl_signal_add( &wlr_surf->events.commit, &wl_surface_info->commit );
+	wl_list_init(&wl_surface_info->producerFenceClientCommit.link);
+	if (producer_fence_protocol_active())
+	{
+		wl_surface_info->producerFenceClientCommit.notify = handle_producer_fence_client_commit;
+		wl_signal_add(&wlr_surf->events.client_commit, &wl_surface_info->producerFenceClientCommit);
+	}
 
 	wlr_surf->data = wl_surface_info;
 
@@ -794,6 +857,18 @@ static void gamescope_swapchain_destroy_co( struct wl_resource *resource );
 
 void gamescope_xwayland_server_t::handle_override_window_content( struct wl_client *client, struct wl_resource *gamescope_swapchain_resource, struct wlr_surface *surface, uint32_t x11_window )
 {
+	const uint64_t ulNow = get_time_in_nanos();
+	if ( gamescope_swapchain_resource )
+	{
+		for ( const auto &[ window, existing ] : content_overrides )
+		{
+			if ( existing->gamescope_swapchain == gamescope_swapchain_resource && existing->surface == surface &&
+				 existing->requested_window == x11_window && ulNow - existing->ulCheckedNs < 100'000'000ul )
+				return;
+		}
+	}
+
+	const uint32_t requested_window = x11_window;
 	x11_window = x11_find_toplevel_for_xid( this->ctx->dpy, x11_window );
 
 	wlserver_x11_surface_info *x11_surface = lookup_x11_surface_info_from_xid( this, x11_window );
@@ -807,7 +882,11 @@ void gamescope_xwayland_server_t::handle_override_window_content( struct wl_clie
 
 	if ( content_overrides.count( x11_window ) ) {
 		if ( content_overrides[x11_window]->gamescope_swapchain == gamescope_swapchain_resource )
+		{
+			content_overrides[x11_window]->requested_window = requested_window;
+			content_overrides[x11_window]->ulCheckedNs = ulNow;
 			return;
+		}
 #ifdef GAMESCOPE_SWAPCHAIN_DEBUG
 		wl_log.infof( "handle_override_window_content: (2) DESTROYING x11_window: 0x%x old_swapchain: %p new_swapchain: %p", x11_window, content_overrides[x11_window]->gamescope_swapchain, gamescope_swapchain_resource );
 #endif
@@ -824,6 +903,8 @@ void gamescope_xwayland_server_t::handle_override_window_content( struct wl_clie
 	co->surface = surface;
 	co->x11_window = x11_window;
 	co->gamescope_swapchain = gamescope_swapchain_resource;
+	co->requested_window = requested_window;
+	co->ulCheckedNs = ulNow;
 	co->surface_destroy_listener.notify = content_override_handle_surface_destroy;
 	wl_signal_add( &surface->events.destroy, &co->surface_destroy_listener );
 	content_overrides[ x11_window ] = co;
@@ -1778,6 +1859,79 @@ static bool filter_global(const struct wl_client *client, const struct wl_global
 	return server && server->get_output() == output;
 }
 
+static wl_protocol_logger *s_pProducerFenceLogger;
+static wl_global *s_pProducerFenceGlobal;
+
+static bool producer_fence_protocol_active()
+{
+    return s_pProducerFenceGlobal != nullptr;
+}
+
+static void producer_fence_protocol_log( void *, wl_protocol_logger_type direction,
+	const wl_protocol_logger_message *message )
+{
+	if ( direction != WL_PROTOCOL_LOGGER_REQUEST || std::strcmp(message->message->name, "attach") ||
+		 std::strcmp(wl_resource_get_class(message->resource), wl_surface_interface.name) ||
+		 message->arguments_count != 3 )
+		return;
+	auto *surf = wlr_surface_from_resource(message->resource);
+	if ( auto *info = get_wl_surface_info(surf) )
+	{
+		info->producerFence = {};
+		// Wayland's server demarshaller gives the wl_object at the start
+		// of the wl_resource. Compare identity only, never dereference it.
+		info->producerPendingAttachment = message->arguments[0].o;
+	}
+}
+
+static void set_producer_fence( wl_client *client, wl_resource *manager, wl_resource *surface,
+	wl_resource *buffer, int32_t fd )
+{
+	droiddeck::ProducerFence fence(fd);
+	wlr_surface *surf = surface && wl_resource_get_client(surface) == client
+		? wlr_surface_from_resource(surface) : nullptr;
+	auto *info = get_wl_surface_info(surf);
+	if (!info || !buffer || wl_resource_get_client(buffer) != client ||
+		!(surf->pending.committed & WLR_SURFACE_STATE_BUFFER) ||
+		info->producerPendingAttachment != buffer || info->producerFence.fence)
+	{
+		wl_resource_post_error(manager, 0, "invalid or duplicate producer fence attachment");
+		return;
+	}
+
+	const int status = fence.SyncStatus();
+	if (status != 0 && status != 1)
+	{
+		wl_resource_post_error(manager, 0, "producer fence requires a real sync_file");
+		return;
+	}
+	info->producerFence = { std::make_shared<droiddeck::ProducerFence>(std::move(fence)),
+		surf->pending.seq };
+}
+
+static const struct droiddeck_game_frame_acquire_v1_interface producer_fence_impl = {
+	.set_acquire_fence = set_producer_fence,
+};
+
+static void bind_producer_fence(wl_client *client, void *, uint32_t, uint32_t id)
+{
+	auto *resource = wl_resource_create(client, &droiddeck_game_frame_acquire_v1_interface, 1, id);
+	if (!resource)
+	{
+		wl_client_post_no_memory(client);
+		return;
+	}
+	wl_resource_set_implementation(resource, &producer_fence_impl, nullptr, nullptr);
+}
+
+static void stop_producer_fence_protocol()
+{
+	if (s_pProducerFenceGlobal)
+		wl_global_destroy(std::exchange(s_pProducerFenceGlobal, nullptr));
+	if (s_pProducerFenceLogger)
+		wl_protocol_logger_destroy(std::exchange(s_pProducerFenceLogger, nullptr));
+}
+
 bool wlsession_init( void ) {
 	static bool s_bInitted = false;
 	if ( s_bInitted )
@@ -1790,6 +1944,7 @@ bool wlsession_init( void ) {
 	wlserver.wlr.headless_backend = wlr_headless_backend_create( wlserver.event_loop );
 
 	wl_display_set_global_filter(wlserver.display, filter_global, nullptr);
+
 
 	const struct wlserver_output_info output_info = {
 		.description = "Virtual gamescope output",
@@ -2167,6 +2322,18 @@ void wlserver_set_keyboard_layout( const char *pszLayout )
 bool wlserver_init( void ) {
 	assert( wlserver.display != nullptr );
 
+	// The backend has round-tripped its parent registry before wlserver_init.
+	// Older hosts, non-Wayland backends or an unarmed host keep the original
+	// producer conventions: do not advertise this inner protocol at all.
+	if (droiddeck::ProducerAcquireEnabled() && GetBackend()->SupportsDroidDeckProducerAcquire())
+	{
+		s_pProducerFenceLogger = wl_display_add_protocol_logger(wlserver.display, producer_fence_protocol_log, nullptr);
+		if (s_pProducerFenceLogger)
+			s_pProducerFenceGlobal = wl_global_create(wlserver.display, &droiddeck_game_frame_acquire_v1_interface, 1, nullptr, bind_producer_fence);
+		if (!s_pProducerFenceGlobal)
+			stop_producer_fence_protocol();
+	}
+
 	wl_list_init(&pending_surfaces);
 
 	wlserver.wlr.multi_backend = wlr_multi_backend_create( wlserver.event_loop );
@@ -2312,6 +2479,7 @@ bool wlserver_init( void ) {
 	{
 		wl_log.errorf("Failed to start backend");
 		wlr_backend_destroy( wlserver.wlr.multi_backend );
+		stop_producer_fence_protocol();
 		wl_display_destroy(wlserver.display);
 		return false;
 	}
@@ -2494,6 +2662,7 @@ void wlserver_run(void)
 		wl_list_remove( &wlserver.session_active.link );
 #endif
 
+	stop_producer_fence_protocol();
 	wl_display_destroy_clients(wlserver.display);
 	wl_display_destroy(wlserver.display);
     wlserver.display = NULL;
@@ -3063,6 +3232,16 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 
 	wlserver_perform_rel_pointer_motion( dx, dy );
 
+	if ( wlserver.bFollowClientPointer )
+	{
+		wlserver.flFollowDX += dx;
+		wlserver.flFollowDY += dy;
+		wlserver.ulLastMovedCursorTime = get_time_in_nanos();
+		wlserver.bCursorHidden = !wlserver.bCursorHasImage;
+		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
+		return;
+	}
+
 	if ( !wlserver_apply_constraint( &dx, &dy ) )
 	{
 		wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
@@ -3087,9 +3266,21 @@ void wlserver_mousemotion( double dx, double dy, uint32_t time )
 	wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
 }
 
-void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic )
+void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic, bool bFromTouch )
 {
 	assert( wlserver_is_lock_held() );
+
+	if ( !bSynthetic && wlserver.bFollowClientPointer )
+	{
+		if ( !bFromTouch )
+			return;
+		wlserver.bFollowClientPointer = false;
+	}
+
+	const double flStepX = x - wlserver.mouse_surface_cursorx;
+	const double flStepY = y - wlserver.mouse_surface_cursory;
+	if ( !bSynthetic && !bFromTouch && ( flStepX != 0.0 || flStepY != 0.0 ) && std::abs( flStepX ) < 256.0 && std::abs( flStepY ) < 256.0 )
+		wlserver_perform_rel_pointer_motion( flStepX, flStepY );
 
 	wlserver.mouse_surface_cursorx = x;
 	wlserver.mouse_surface_cursory = y;
@@ -3228,6 +3419,38 @@ static void apply_touchscreen_orientation(GamescopePanelOrientation orientation,
 	*y = ty;
 }
 
+struct TouchClickState
+{
+	std::set<int> ids;
+	int nOwner = -1;
+};
+
+static TouchClickState s_TouchClick;
+
+static bool touch_click_claim( TouchClickState &state, int nTouchId )
+{
+	if ( state.ids.empty() )
+		state.nOwner = nTouchId;
+	state.ids.insert( nTouchId );
+	return state.nOwner == nTouchId;
+}
+
+static bool touch_click_drives( const TouchClickState &state, int nTouchId )
+{
+	return state.nOwner == nTouchId;
+}
+
+static bool touch_click_lift( TouchClickState &state, int nTouchId )
+{
+	const bool bTracked = state.ids.erase( nTouchId ) > 0;
+	if ( state.nOwner == nTouchId )
+	{
+		state.nOwner = -1;
+		return true;
+	}
+	return !bTracked && state.nOwner < 0;
+}
+
 void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool bAlwaysWarpCursor, gamescope::IBackendConnector* connector )
 {
 	assert( wlserver_is_lock_held() );
@@ -3271,21 +3494,33 @@ void wlserver_touchmotion( double x, double y, int touch_id, uint32_t time, bool
 		}
 		else if ( eMode == gamescope::TouchClickModes::Disabled )
 		{
-			return;
+			if ( !bAlwaysWarpCursor )
+				return;
+
+			wlserver_mousewarp( tx, ty, time, false );
 		}
 		else if ( eMode == gamescope::TouchClickModes::Trackpad )
 		{
-			wlserver_mousemotion( trackpad_dx, trackpad_dy, time );
+			if ( touch_click_drives( s_TouchClick, touch_id ) )
+				wlserver_mousemotion( trackpad_dx, trackpad_dy, time );
 		}
-		else
+		else if ( bAlwaysWarpCursor || touch_click_drives( s_TouchClick, touch_id ) )
 		{
 			g_bPendingTouchMovement = true;
 
-			wlserver_mousewarp( tx, ty, time, false );
+			wlserver_mousewarp( tx, ty, time, false, !bAlwaysWarpCursor );
 		}
 	}
 
 	bump_input_counter();
+}
+
+static bool touch_click_press( bool *pHeld, int nMode, uint32_t uButton )
+{
+	if ( uButton == 0 || nMode < 0 || nMode >= WLSERVER_BUTTON_COUNT || pHeld[ nMode ] )
+		return false;
+	pHeld[ nMode ] = true;
+	return true;
 }
 
 void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamescope::IBackendConnector* connector )
@@ -3323,23 +3558,22 @@ void wlserver_touchdown( double x, double y, int touch_id, uint32_t time, gamesc
 		{
 			return;
 		}
-		else
+		else if ( touch_click_claim( s_TouchClick, touch_id ) )
 		{
 			g_bPendingTouchMovement = true;
 
 			if ( eMode != gamescope::TouchClickModes::Trackpad )
 			{
-				wlserver_mousewarp( tx, ty, time, false );
+				wlserver_mousewarp( tx, ty, time, false, true );
+				wlserver.ulTouchDownWarps++;
 			}
 
 			uint32_t button = TouchClickModeToLinuxButton( eMode );
 
-			if ( button != 0 && eMode < WLSERVER_BUTTON_COUNT )
+			if ( touch_click_press( wlserver.button_held, eMode, button ) )
 			{
 				wlr_seat_pointer_notify_button( wlserver.wlr.seat, time, button, WL_POINTER_BUTTON_STATE_PRESSED );
 				wlr_seat_pointer_notify_frame( wlserver.wlr.seat );
-
-				wlserver.button_held[ eMode ] = true;
 			}
 		}
 	}
@@ -3353,7 +3587,8 @@ void wlserver_touchup( int touch_id, uint32_t time )
 
 	// Release whatever the touch pressed even if its surface is gone, or the seat keeps the button down.
 	bool bReleasedAny = false;
-	for ( int i = 0; i < WLSERVER_BUTTON_COUNT; i++ )
+	const bool bClickTouch = touch_click_lift( s_TouchClick, touch_id );
+	for ( int i = 0; bClickTouch && i < WLSERVER_BUTTON_COUNT; i++ )
 	{
 		if ( wlserver.button_held[ i ] == true )
 		{

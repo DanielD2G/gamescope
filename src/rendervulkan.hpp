@@ -162,7 +162,7 @@ public:
 	};
 
 	bool BInit( uint32_t width, uint32_t height, uint32_t depth, uint32_t drmFormat, createFlags flags, wlr_dmabuf_attributes *pDMA = nullptr, uint32_t contentWidth = 0, uint32_t contentHeight = 0, CVulkanTexture *pExistingImageToReuseMemory = nullptr, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb = nullptr );
-	bool BInitFromSwapchain( VkImage image, uint32_t width, uint32_t height, VkFormat format );
+	bool BInitFromSwapchain( VkImage image, uint32_t width, uint32_t height, VkFormat format, bool transferOnly = false );
 
 	uint32_t IncRef();
 	uint32_t DecRef();
@@ -281,6 +281,8 @@ enum AlphaBlendingMode_t
 //#define DRM_MODE_BLEND_COVERAGE		1
 //#define DRM_MODE_BLEND_PIXEL_NONE	2
 
+namespace droiddeck { class ProducerFence; }
+
 struct FrameInfo_t
 {
 	bool useFSRLayer0;
@@ -309,6 +311,7 @@ struct FrameInfo_t
 	struct Layer_t
 	{
 		gamescope::Rc<CVulkanTexture> tex;
+		std::shared_ptr<droiddeck::ProducerFence> pProducerFence;
 		int zpos;
 
 		vec2_t offset;
@@ -378,6 +381,7 @@ struct FrameInfo_t
 			if ( m_nCount >= k_nMaxLayers )
 				return nullptr;
 
+			m_Layers[m_nCount].pProducerFence.reset();
 			return &m_Layers[ m_nCount++ ];
 		}
 
@@ -586,9 +590,13 @@ struct VulkanOutput_t
 
 	std::shared_ptr<gamescope::BackendBlob> swapchainHDRMetadata;
 	VkSwapchainKHR swapChain;
-	VkFence acquireFence;
+	VkFence acquireFence = VK_NULL_HANDLE;
+	bool copyToSwapchain = false;
+	std::vector<gamescope::OwningRc<CVulkanTexture>> presentationImages;
 
 	uint32_t nOutImage; // swapchain index in nested mode, or ping/pong between two RTs
+	uint32_t nLastOutImage = 0;
+	uint32_t nDeferredOutImage = 0;
 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImages;
 	std::vector<gamescope::OwningRc<CVulkanTexture>> outputImagesPartialOverlay;
 	gamescope::OwningRc<CVulkanTexture> temporaryHackyBlankImage;
@@ -756,6 +764,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(CreateDescriptorPool) \
 	VK_FUNC(CreateDescriptorSetLayout) \
 	VK_FUNC(CreateFence) \
+	VK_FUNC(DestroyFence) \
 	VK_FUNC(CreateGraphicsPipelines) \
 	VK_FUNC(CreateImage) \
 	VK_FUNC(CreateImageView) \
@@ -788,6 +797,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
 	VK_FUNC(GetImageMemoryRequirements) \
 	VK_FUNC(GetImageSubresourceLayout) \
 	VK_FUNC(GetMemoryFdKHR) \
+	VK_FUNC(GetMemoryFdPropertiesKHR) \
 	VK_FUNC(GetQueryPoolResults) \
 	VK_FUNC(GetSemaphoreCounterValue) \
 	VK_FUNC(GetSwapchainImagesKHR) \
@@ -862,9 +872,17 @@ public:
 	inline VkPipelineLayout pipelineLayout() {return m_pipelineLayout;}
 	inline int drmRenderFd() {return m_drmRendererFd;}
 	inline bool supportsModifiers() {return m_bSupportsModifiers;}
+	// VK_EXT_robustness2's nullDescriptor. A Mali driver through Venus has no robustness2: unused
+	// descriptor slots then point at a 1x1 texture instead of VK_NULL_HANDLE.
+	inline bool supportsNullDescriptor() {return m_bSupportsNullDescriptor;}
+	inline uint32_t vendorID() const {return m_uVendorID;}
+	inline const VkPhysicalDeviceMemoryProperties &memoryProperties() const {return m_memoryProperties;}
+	inline bool supportsMutableSwapchain() {return m_bSupportsMutableSwapchain;}
+	inline bool supportsPresentWait() {return m_bSupportsPresentWait;}
 	inline bool hasDrmPrimaryDevId() {return m_bHasDrmPrimaryDevId;}
 	inline dev_t primaryDevId() {return m_drmPrimaryDevId;}
 	inline bool supportsFp16() {return m_bSupportsFp16;}
+	inline bool ycbcrImmutableSamplers() {return m_bYcbcrImmutableSamplers;}
 	inline std::vector<VkExtensionProperties>& supportedExtensions() {return m_supportedExts;}
 
 	inline std::pair<void *, uint32_t> uploadBufferData(uint32_t size)
@@ -914,6 +932,9 @@ protected:
 	VkQueue m_generalQueue = nullptr;
 	VkSamplerYcbcrConversion m_ycbcrConversion = VK_NULL_HANDLE;
 	VkSampler m_ycbcrSampler = VK_NULL_HANDLE;
+	// Binding 4 carries immutable YCbCr samplers; off when the driver refuses every composite
+	// pipeline with them (Mali-G615 through Venus: VK_ERROR_INITIALIZATION_FAILED).
+	bool m_bYcbcrImmutableSamplers = true;
 	VkDescriptorSetLayout m_descriptorSetLayout = VK_NULL_HANDLE;
 	VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
 	VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
@@ -930,6 +951,9 @@ protected:
 	uint32_t m_uVendorID = 0;
 	bool m_bHasDrmPrimaryDevId = false;
 	bool m_bSupportsModifiers = false;
+	bool m_bSupportsNullDescriptor = false;
+	bool m_bSupportsMutableSwapchain = false;
+	bool m_bSupportsPresentWait = false;
 	bool m_bInitialized = false;
 
 

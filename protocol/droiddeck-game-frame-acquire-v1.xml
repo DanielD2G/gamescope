@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="droiddeck_game_frame_acquire_v1">
+  <interface name="droiddeck_game_frame_acquire_v1" version="1">
+    <description summary="guest producer acquire fence">
+      Immediately after wl_surface.attach and before the associated nonempty
+      commit, submit the successful or pending Linux sync_file representing the
+      final writer of that exact attachment. The caller closes its descriptor
+      after marshalling. This does not change wl_buffer release semantics.
+      Without a genuine positive descriptor, omit the sideband.
+    </description>
+    <request name="set_acquire_fence">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="buffer" type="object" interface="wl_buffer"/>
+      <arg name="fence" type="fd"/>
+    </request>
+  </interface>
+</protocol>

@@ -3,9 +3,11 @@
 #include <wayland-server-core.h>
 #include "WaylandDecls.h"
 #include <memory>
+#include <unordered_map>
 #include <optional>
 #include <vector>
 #include "vulkan_include.h"
+#include "droiddeck_producer_fence.hpp"
 
 
 #include "wlr_begin.hpp"
@@ -57,6 +59,10 @@ struct wlserver_wl_surface_info
 	uint64_t desired_present_time = 0;
 
 	uint64_t last_refresh_cycle = 0;
+	const void *producerPendingAttachment = nullptr;
+	droiddeck::PendingProducerFence producerFence;
+	std::unordered_map<uint32_t, droiddeck::PendingProducerFence> committedProducerFences;
+	struct wl_listener producerFenceClientCommit;
 };
 
 wlserver_wl_surface_info *get_wl_surface_info(struct wlr_surface *wlr_surf);

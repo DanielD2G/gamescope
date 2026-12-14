@@ -50,6 +50,7 @@ struct ResListEntry_t {
 	uint64_t desired_present_time;
 	std::shared_ptr<gamescope::CAcquireTimelinePoint> pAcquirePoint;
 	std::shared_ptr<gamescope::CReleaseTimelinePoint> pReleasePoint;
+	std::shared_ptr<droiddeck::ProducerFence> pProducerFence;
 };
 
 struct wlserver_content_override;
@@ -168,6 +169,12 @@ struct wlserver_t {
 	uint64_t ulLastMovedCursorTime = 0;
 	bool bCursorHidden = true;
 	bool bCursorHasImage = true;
+	bool bFollowClientPointer = false;
+	double flFollowDX = 0.0;
+	double flFollowDY = 0.0;
+	double flSentDX = 0.0;
+	double flSentDY = 0.0;
+	uint64_t ulTouchDownWarps = 0;
 	
 	bool button_held[ WLSERVER_BUTTON_COUNT ];
 	std::set <uint32_t> touch_down_ids;
@@ -271,7 +278,7 @@ void wlserver_clear_dropdowns();
 void wlserver_notify_dropdown( struct wlr_surface *wlrsurface, int nX, int nY );
 void wlserver_mousemotion( double x, double y, uint32_t time );
 void wlserver_mousehide();
-void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic );
+void wlserver_mousewarp( double x, double y, uint32_t time, bool bSynthetic, bool bFromTouch = false );
 void wlserver_mousebutton( int button, bool press, uint32_t time );
 void wlserver_mousewheel( double x, double y, uint32_t time );
 bool wlserver_input_held();

@@ -23,6 +23,8 @@
 #include <optional>
 
 #include <poll.h>
+#include <time.h>
+#include <cstdlib>
 #include <sys/stat.h>
 // For limiter file.
 #include <time.h>
@@ -197,6 +199,10 @@ namespace GamescopeWSILayer {
     }();
 
     return s_minImageCount;
+  }
+
+  static uint32_t getMinImageCount(bool forcingFifo) {
+    return forcingFifo ? std::min(getMinImageCount(), 3u) : getMinImageCount();
   }
 
   static bool getEnsureMinImageCount() {
@@ -475,6 +481,32 @@ namespace GamescopeWSILayer {
 
     // Cached for comparison.
     std::optional<VkRect2D> cachedWindowRect;
+
+    std::optional<bool> presentBypass;
+    bool presentBypassHdr = false;
+    uint64_t presentBypassNs = 0;
+
+    static uint64_t presentBypassIntervalNs() {
+      static const uint64_t interval = [] {
+        const char *v = getenv("DROIDDECK_WSI_BYPASS_CHECK_MS");
+        return uint64_t(v && *v ? strtoull(v, nullptr, 10) : 0) * 1000000ull;
+      }();
+      return interval;
+    }
+
+    bool canBypassXWaylandAtPresent(bool hdrColorspace) {
+      if (isWayland())
+        return true;
+      timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const uint64_t now = uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+      if (!presentBypass || presentBypassHdr != hdrColorspace || now - presentBypassNs >= presentBypassIntervalNs()) {
+        presentBypass = canBypassXWayland(hdrColorspace);
+        presentBypassHdr = hdrColorspace;
+        presentBypassNs = now;
+      }
+      return *presentBypass;
+    }
 
     bool isWayland() const {
       // Is native Wayland?
@@ -954,7 +986,7 @@ namespace GamescopeWSILayer {
 
         pSurfaceCapabilities->currentExtent = rect->extent;
       }
-      pSurfaceCapabilities->minImageCount = getMinImageCount();
+      pSurfaceCapabilities->minImageCount = getMinImageCount(gamescopeIsForcingFifo(gamescopeSurface->waylandObjects));
 
       return VK_SUCCESS;
     }
@@ -997,7 +1029,7 @@ namespace GamescopeWSILayer {
 
         pSurfaceCapabilities->surfaceCapabilities.currentExtent = rect->extent;
       }
-      pSurfaceCapabilities->surfaceCapabilities.minImageCount = getMinImageCount();
+      pSurfaceCapabilities->surfaceCapabilities.minImageCount = getMinImageCount(gamescopeIsForcingFifo(gamescopeSurface->waylandObjects));
 
       return VK_SUCCESS;
     }
@@ -1275,7 +1307,7 @@ namespace GamescopeWSILayer {
 
       uint32_t minImageCount = swapchainInfo.minImageCount;
       if (getEnsureMinImageCount())
-        minImageCount = std::max(getMinImageCount(), minImageCount);
+        minImageCount = std::max(getMinImageCount(gamescopeIsForcingFifo(gamescopeSurface->waylandObjects)), minImageCount);
       swapchainInfo.minImageCount = minImageCount;
 
       fprintf(stderr, "[Gamescope WSI] Creating swapchain for xid: 0x%0x - oldSwapchain: %p - provided minImageCount: %u - minImageCount: %u - format: %s - colorspace: %s - flip: %s\n",
@@ -1597,7 +1629,12 @@ namespace GamescopeWSILayer {
             continue;
           }
 
-          const bool canBypass = gamescopeSurface->canBypassXWayland(gamescopeSwapchain->isHdrColorspace);
+          if (!frameLimiterAware && gamescopeSwapchain->forceFifo != forceFifo &&
+              getMinImageCount(true) != getMinImageCount(false) &&
+              !(gamescopeSurface->flags & GamescopeLayerClient::Flag::NoSuboptimal))
+            UpdateSwapchainResult(VK_SUBOPTIMAL_KHR);
+
+          const bool canBypass = gamescopeSurface->canBypassXWaylandAtPresent(gamescopeSwapchain->isHdrColorspace);
           if (canBypass != gamescopeSwapchain->isBypassingXWayland) {
             if (canBypass) {
               if (!(gamescopeSurface->flags & GamescopeLayerClient::Flag::NoSuboptimal))

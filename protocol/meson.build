@@ -43,6 +43,10 @@ protocols = [
 	'gamescope-private.xml',
 	'gamescope-action-binding.xml',
 
+	'droiddeck-refresh-v1.xml',
+	'droiddeck-game-frame-acquire-v1.xml',
+	'droiddeck-frame-acquire-v1.xml',
+
 	# wlroots protocols
 	'wlr-layer-shell-unstable-v1.xml',
 ]

@@ -55,7 +55,9 @@ void commit_t::OnPollIn()
 
     {
         std::unique_lock lock( m_WaitableCommitStateMutex );
-        if ( !CloseFenceInternal() )
+        const bool bFailedProducerFence = m_bProducerFence &&
+            droiddeck::ProducerFenceStatus(m_nCommitFence) != 1;
+        if ( !CloseFenceInternal() || bFailedProducerFence )
             return;
     }
 
@@ -86,6 +88,8 @@ void commit_t::Signal()
         mangoapp_nudge_app_frame( k_uMangoappLegacyMsgType, now );
     if ( m_uMangoMsgType != 0 )
         mangoapp_nudge_app_frame( m_uMangoMsgType, now );
+    if ( m_bDroidDeckHudFrame )
+        droiddeck_hud_app_frame( now );
 }
 
 void commit_t::OnPollHangUp()
@@ -105,21 +109,24 @@ bool commit_t::CloseFenceInternal()
     if ( m_nCommitFence < 0 )
         return false;
 
-    // Will automatically remove from epoll!
-    g_ImageWaiter.RemoveWaitable( this );
+    // Do not recreate an Rc after deletion has started.
+    if ( HasLiveReferences() )
+        g_ImageWaiter.RemoveWaitable( this );
     close( m_nCommitFence );
     m_nCommitFence = -1;
     return true;
 }
 
-void commit_t::SetFence( int nFence, bool bMangoNudge, uint32_t uMangoMsgType, CommitDoneList_t *pDoneCommits )
+void commit_t::SetFence( int nFence, bool bMangoNudge, uint32_t uMangoMsgType, const std::shared_ptr<CommitDoneList_t> &pDoneCommits, bool bDroidDeckHudFrame, bool bProducerFence )
 {
     std::unique_lock lock( m_WaitableCommitStateMutex );
     CloseFenceInternal();
 
     m_nCommitFence = nFence;
+    m_bProducerFence = bProducerFence;
     m_bMangoNudge = bMangoNudge;
     m_uMangoMsgType = uMangoMsgType;
+    m_bDroidDeckHudFrame = bDroidDeckHudFrame;
     m_pDoneCommits = pDoneCommits;
 }
 

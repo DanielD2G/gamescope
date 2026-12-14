@@ -134,6 +134,8 @@ struct steamcompmgr_win_t {
 
 	bool isFullscreen = false;
 	bool isSysTrayIcon = false;
+
+	bool iconifyRequested = false;
 	bool sizeHintsSpecified = false;
 	bool skipTaskbar = false; 
 	bool skipPager = false;
@@ -144,6 +146,7 @@ struct steamcompmgr_win_t {
 	bool outdatedInteractiveFocus = false;
 
 	uint64_t last_commit_first_latch_time = 0;
+	uint64_t limiter_latch_target_time = 0;
 	uint64_t last_commit_present_time = 0;
 
 	bool hasHwndStyle = false;

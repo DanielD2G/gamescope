@@ -1,6 +1,7 @@
 #include "steamcompmgr_shared.hpp"
 #include "Utils/NonCopyable.h"
 
+#include <memory>
 #include <optional>
 #include "main.hpp"
 #include "rendervulkan.hpp"
@@ -34,13 +35,14 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable,
 
 	// Returns true if we had a fence that was closed.
 	bool CloseFenceInternal();
-	void SetFence( int nFence, bool bMangoNudge, uint32_t uMangoMsgType, CommitDoneList_t *pDoneCommits );
+	void SetFence( int nFence, bool bMangoNudge, uint32_t uMangoMsgType, const std::shared_ptr<CommitDoneList_t> &pDoneCommits, bool bDroidDeckHudFrame = false, bool bProducerFence = false );
 
 	bool ShouldPreemptivelyUpscale( GamescopeUpscaleFilter eFilter, GamescopeUpscaleScaler eScaler );
 
 	struct wlr_buffer *buf = nullptr;
 	gamescope::Rc<CVulkanTexture> vulkanTex;
 	std::optional<UpscaledTexture_t> upscaledTexture;
+	std::shared_ptr<droiddeck::ProducerFence> pProducerFence;
 
 	gamescope::Rc<CVulkanTexture> GetTexture( GamescopeUpscaleFilter eFilter, GamescopeUpscaleScaler eScaler, GamescopeAppTextureColorspace &colorspace )
 	{
@@ -78,8 +80,10 @@ struct commit_t final : public gamescope::RcObject, public gamescope::IWaitable,
 
 	std::mutex m_WaitableCommitStateMutex;
 	int m_nCommitFence = -1;
+	bool m_bProducerFence = false;
 	bool m_bMangoNudge = false;
 	// Typed mangoapp stream to nudge, 0 for none, never the legacy type.
 	uint32_t m_uMangoMsgType = 0;
-	CommitDoneList_t *m_pDoneCommits = nullptr; // I hate this
+	bool m_bDroidDeckHudFrame = false;
+	std::shared_ptr<CommitDoneList_t> m_pDoneCommits; // I hate this
 };

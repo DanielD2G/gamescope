@@ -118,6 +118,9 @@ namespace gamescope
 
     void CBaseBackendFb::SetBuffer( wlr_buffer *pClientBuffer )
     {
+        if ( pClientBuffer )
+            m_bShowsClientBuffer = true;
+
         if ( m_pClientBuffer == pClientBuffer )
             return;
             
@@ -135,6 +138,9 @@ namespace gamescope
 
     void CBaseBackendFb::SetReleasePoint( std::shared_ptr<CReleaseTimelinePoint> pReleasePoint )
     {
+        if ( pReleasePoint )
+            m_bShowsClientBuffer = true;
+
         if ( m_pReleasePoint == pReleasePoint )
             return;
 

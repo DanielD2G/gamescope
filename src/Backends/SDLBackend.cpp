@@ -20,14 +20,20 @@
 #include "steamcompmgr.hpp"
 #include "Utils/Defer.h"
 #include "refresh_rate.h"
+#include "log.hpp"
+#include "sdl_refresh.hpp"
 
 #include "sdlscancodetable.hpp"
 
 static int g_nOldNestedRefresh = 0;
 static bool g_bWindowFocused = true;
+static int g_nLastLoggedConfiguredRefresh = -1;
+static int g_nLastLoggedDesktopRefresh = -1;
+static int g_nLastLoggedEffectiveRefresh = -1;
 
 static int g_nOutputWidthPts = 0;
 static int g_nOutputHeightPts = 0;
+static LogScope sdl_log( "sdl_backend" );
 
 extern bool g_bForceHDR10OutputDebug;
 extern bool steamMode;
@@ -51,6 +57,7 @@ namespace gamescope
 		GAMESCOPE_SDL_EVENT_VISIBLE,
 		GAMESCOPE_SDL_EVENT_GRAB,
 		GAMESCOPE_SDL_EVENT_CURSOR,
+		GAMESCOPE_SDL_EVENT_WINDOW_MODE,
 
 		GAMESCOPE_SDL_EVENT_COUNT,
 	};
@@ -114,6 +121,7 @@ namespace gamescope
         virtual void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info ) override;
         virtual void SetRelativeMouseMode( bool bRelative ) override;
         virtual void SetVisible( bool bVisible ) override;
+        virtual void SetWindowMode( bool bFullscreen, int nWidth, int nHeight ) override;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) override;
         virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) override;
@@ -179,6 +187,7 @@ namespace gamescope
         void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info );
         void SetRelativeMouseMode( bool bRelative );
         void SetVisible( bool bVisible );
+        void SetWindowMode( bool bFullscreen, int nWidth, int nHeight );
         void SetTitle( std::shared_ptr<std::string> szTitle );
         void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels );
         void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection );
@@ -193,6 +202,12 @@ namespace gamescope
 		bool m_bShown = false;
 		CSDLConnector m_Connector; // Window.
 		uint32_t m_uUserEventIdBase = 0u;
+		std::atomic<bool> m_bWantFullscreen = { false };
+		std::atomic<int> m_nWantWidth = { 0 };
+		std::atomic<int> m_nWantHeight = { 0 };
+		bool m_bAppliedFullscreen = false;
+		int m_nAppliedWidth = 0;
+		int m_nAppliedHeight = 0;
 		std::vector<const char *> m_pszInstanceExtensions;
 
 		std::thread m_SDLThread;
@@ -346,13 +361,14 @@ namespace gamescope
 		if ( !oCompositeResult )
 			return -EINVAL;
 
+		// Present has no render-finished semaphore, so wait before the native consumer can read
+		// the old contents. This serializes composition and present; a future pipelined path must
+		// signal a binary render-finished semaphore and make vkQueuePresentKHR wait on it.
+		vulkan_wait( *oCompositeResult, true );
+
 		vulkan_present_to_window();
 
 		// TODO: Hook up PresentationFeedback.
-
-		// Wait for the composite result on our side *after* we
-		// commit the buffer to the compositor to avoid a bubble.
-		vulkan_wait( *oCompositeResult, true );
 
 		GetVBlankTimer().UpdateWasCompositing( true );
 		GetVBlankTimer().UpdateLastDrawTime( get_time_in_nanos() - g_SteamCompMgrVBlankTime.ulWakeupTime );
@@ -371,6 +387,10 @@ namespace gamescope
 	void CSDLConnector::SetVisible( bool bVisible )
 	{
 		m_pBackend->SetVisible( bVisible );
+	}
+	void CSDLConnector::SetWindowMode( bool bFullscreen, int nWidth, int nHeight )
+	{
+		m_pBackend->SetWindowMode( bFullscreen, nWidth, nHeight );
 	}
 	void CSDLConnector::SetTitle( std::shared_ptr<std::string> szTitle )
 	{
@@ -506,8 +526,10 @@ namespace gamescope
 
 	bool CSDLBackend::SupportsExplicitSync() const
 	{
-		// We use a Vulkan swapchain, so yes.
-		return true;
+		// We use a Vulkan swapchain, so yes - unless the kernel cannot signal the timelines
+		// (no DRM_IOCTL_SYNCOBJ_EVENTFD before Linux 6.6): GAMESCOPE_DISABLE_EXPLICIT_SYNC=1.
+		const char *pszDisable = getenv( "GAMESCOPE_DISABLE_EXPLICIT_SYNC" );
+		return !( pszDisable && *pszDisable == '1' );
 	}
 
 	bool CSDLBackend::IsPaused() const
@@ -543,6 +565,13 @@ namespace gamescope
 	{
 		m_bApplicationVisible = bVisible;
 		PushUserEvent( GAMESCOPE_SDL_EVENT_VISIBLE );
+	}
+	void CSDLBackend::SetWindowMode( bool bFullscreen, int nWidth, int nHeight )
+	{
+		m_bWantFullscreen = bFullscreen;
+		m_nWantWidth = nWidth;
+		m_nWantHeight = nHeight;
+		PushUserEvent( GAMESCOPE_SDL_EVENT_WINDOW_MODE );
 	}
 	void CSDLBackend::SetTitle( std::shared_ptr<std::string> szTitle )
 	{
@@ -848,7 +877,23 @@ namespace gamescope
 								display_index = SDL_GetWindowDisplayIndex( m_Connector.GetSDLWindow() );
 								if ( SDL_GetDesktopDisplayMode( display_index, &mode ) == 0 )
 								{
-									g_nOutputRefresh = ConvertHztomHz( mode.refresh_rate );
+									const int nDesktopRefresh = ConvertHztomHz( mode.refresh_rate );
+									const SDLRefreshChoice refresh = ChooseSDLRefresh( g_nOldNestedRefresh, nDesktopRefresh );
+									g_nOutputRefresh = refresh.refresh;
+
+									if ( g_nLastLoggedConfiguredRefresh != g_nOldNestedRefresh ||
+									     g_nLastLoggedDesktopRefresh != nDesktopRefresh ||
+									     g_nLastLoggedEffectiveRefresh != refresh.refresh )
+									{
+										sdl_log.infof( "Refresh mode: configured=%.3fHz desktop=%.3fHz effective=%.3fHz source=%s",
+											ConvertmHzToHz( float( g_nOldNestedRefresh ) ),
+											ConvertmHzToHz( float( nDesktopRefresh ) ),
+											ConvertmHzToHz( float( refresh.refresh ) ),
+											refresh.configured ? "configured -r" : "SDL desktop" );
+										g_nLastLoggedConfiguredRefresh = g_nOldNestedRefresh;
+										g_nLastLoggedDesktopRefresh = nDesktopRefresh;
+										g_nLastLoggedEffectiveRefresh = refresh.refresh;
+									}
 								}
 							}
 							break;
@@ -891,6 +936,38 @@ namespace gamescope
 							else
 							{
 								SDL_HideWindow( m_Connector.GetSDLWindow() );
+							}
+						}
+					}
+					else if ( event.type == GetUserEventIndex( GAMESCOPE_SDL_EVENT_WINDOW_MODE ) )
+					{
+						const bool bFullscreen = m_bWantFullscreen;
+						const int nWidth = bFullscreen ? 0 : m_nWantWidth.load();
+						const int nHeight = bFullscreen ? 0 : m_nWantHeight.load();
+
+						if ( bFullscreen != m_bAppliedFullscreen || nWidth != m_nAppliedWidth || nHeight != m_nAppliedHeight )
+						{
+							m_bAppliedFullscreen = bFullscreen;
+							m_nAppliedWidth = nWidth;
+							m_nAppliedHeight = nHeight;
+							g_bFullscreen = bFullscreen;
+							SDL_SetWindowFullscreen( m_Connector.GetSDLWindow(), bFullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0 );
+							if ( !bFullscreen )
+							{
+								static constexpr int k_nDesktopChromeHeight = 96;
+
+								SDL_Rect usable = {};
+								const int nDisplay = SDL_GetWindowDisplayIndex( m_Connector.GetSDLWindow() );
+								const bool bKnown = SDL_GetDisplayUsableBounds( nDisplay, &usable ) == 0;
+								if ( bKnown && ( nWidth > usable.w || nHeight + k_nDesktopChromeHeight > usable.h ) )
+								{
+									SDL_MaximizeWindow( m_Connector.GetSDLWindow() );
+								}
+								else
+								{
+									SDL_RestoreWindow( m_Connector.GetSDLWindow() );
+									SDL_SetWindowSize( m_Connector.GetSDLWindow(), nWidth, nHeight );
+								}
 							}
 						}
 					}

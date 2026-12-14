@@ -30,8 +30,10 @@
  */
 
 #include "backend.h"
+#include "droiddeck_frame_trace.hpp"
 #include "gamescope_shared.h"
 #include "xwayland_ctx.hpp"
+#include <cmath>
 #include <X11/X.h>
 #include <X11/Xlib.h>
 #include <X11/Xcursor/Xcursor.h>
@@ -57,6 +59,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/inotify.h>
 #include <sys/time.h>
@@ -99,6 +102,7 @@
 #include "BufferMemo.h"
 #include "vrclient_detect.h"
 #include "Utils/Process.h"
+#include "Utils/CursorRouting.h"
 
 #include "wlr_begin.hpp"
 #include "wlr/types/wlr_pointer_constraints_v1.h"
@@ -297,6 +301,7 @@ update_runtime_info();
 gamescope::ConVar<bool> cv_adaptive_sync( "adaptive_sync", false, "Whether or not adaptive sync is enabled if available." );
 gamescope::ConVar<bool> cv_adaptive_sync_ignore_overlay( "adaptive_sync_ignore_overlay", false, "Whether or not to ignore overlay planes for pushing commits with adaptive sync." );
 gamescope::ConVar<int> cv_adaptive_sync_overlay_cycles( "adaptive_sync_overlay_cycles", 1, "Number of vblank cycles to ignore overlay repaints before forcing a commit with adaptive sync." );
+gamescope::ConVar<int> cv_external_overlay_hold_cycles( "external_overlay_hold_cycles", 4, "Number of vblank cycles an external overlay's repaint waits for the next base plane commit on a fixed refresh output, 0 repaints at once." );
 gamescope::ConVar<bool> cv_adaptive_sync_uncapped( "adaptive_sync_uncapped", true, "Whether or not to allow mailbox/immediate clients to run uncapped with adaptive sync by deferring paints until the display can take a new flip." );
 
 gamescope::ConVar<bool> cv_upscale_preemptive( "upscale_preemptive", true, "Allow pre-emptive upscaling" );
@@ -930,7 +935,7 @@ constexpr const T& clamp( const T& x, const T& min, const T& max )
 
 extern bool g_bForceRelativeMouse;
 
-CommitDoneList_t g_steamcompmgr_xdg_done_commits;
+std::shared_ptr<CommitDoneList_t> g_steamcompmgr_xdg_done_commits = std::make_shared<CommitDoneList_t>();
 
 
 static std::mutex s_KeysToCloseMutex;
@@ -1118,6 +1123,7 @@ uint32_t		lastPublishedInputCounter;
 
 std::atomic<bool> hasRepaint = false;
 bool			hasRepaintNonBasePlane = false;
+bool			hasRepaintExternalOverlay = false;
 
 bool			g_bUpdateForwardedVROverlays = false;
 
@@ -1222,6 +1228,25 @@ static const uint64_t g_uDynamicRefreshDelay = 600'000'000; // 600ms
 static int g_nCombinedAppRefreshCycleOverride[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT] = { 0, 0 };
 bool g_nCombinedAppRefreshCycleChangeRefresh[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT] = { true, true };
 bool g_nCombinedAppRefreshCycleChangeFPS[gamescope::GAMESCOPE_SCREEN_TYPE_COUNT] = { true, true };
+
+int steamcompmgr_get_app_target_fps()
+{
+	return g_nSteamCompMgrTargetFPS;
+}
+
+int steamcompmgr_get_app_dynamic_refresh()
+{
+	if ( !GetBackend()->GetCurrentConnector() )
+		return 0;
+	return g_nDynamicRefreshRate[ GetBackend()->GetCurrentConnector()->GetScreenType() ];
+}
+
+static std::atomic<bool> g_bDisplayRatesChanged = { false };
+
+void steamcompmgr_display_rates_changed()
+{
+	g_bDisplayRatesChanged = true;
+}
 
 static void _update_app_target_refresh_cycle()
 {
@@ -1850,16 +1875,23 @@ import_commit (
 		commit->fifo = false;
 	}
 
-	if ( gamescope::OwningRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
+	struct wlr_dmabuf_attributes dmabuf = {0};
+	const bool bDmabuf = wlr_buffer_get_dmabuf( buf, &dmabuf );
+
+	// Only a dma-buf's texture shows the buffer itself. A shm buffer's texture is a copy taken at
+	// import, and Xwayland without glamor commits the same shm buffers again with new pixels.
+	if ( bDmabuf )
 	{
-		// Going from OwningRc -> Rc now.
-		commit->vulkanTex = pTexture;
-		return commit;
+		if ( gamescope::OwningRc<CVulkanTexture> pTexture = s_BufferMemos.LookupVulkanTexture( buf ) )
+		{
+			// Going from OwningRc -> Rc now.
+			commit->vulkanTex = pTexture;
+			return commit;
+		}
 	}
 
-	struct wlr_dmabuf_attributes dmabuf = {0};
 	gamescope::OwningRc<gamescope::IBackendFb> pBackendFb;
-	if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
+	if ( bDmabuf )
 	{
 		pBackendFb = GetBackend()->ImportDmabufToBackend( &dmabuf );
 	}
@@ -1873,7 +1905,8 @@ import_commit (
 
 	commit->vulkanTex = pOwnedTexture;
 
-	s_BufferMemos.MemoizeBuffer( buf, std::move( pOwnedTexture ) );
+	if ( bDmabuf )
+		s_BufferMemos.MemoizeBuffer( buf, std::move( pOwnedTexture ) );
 
 	return commit;
 }
@@ -2025,19 +2058,67 @@ void MouseCursor::UpdatePosition()
 	if ( pConstraint && pConstraint->current.cursor_hint.enabled )
 	{
 		m_bConstrained = true;
-
 		m_x = pConstraint->current.cursor_hint.x;
 		m_y = pConstraint->current.cursor_hint.y;
+		wlserver_unlock();
+		return;
 	}
-	else
-	{
-		m_bConstrained = false;
+	m_bConstrained = false;
 
+
+	if ( m_imageEmpty )
+	{
 		m_x = wlserver.mouse_surface_cursorx;
 		m_y = wlserver.mouse_surface_cursory;
+		wlserver_unlock();
+		return;
 	}
 	wlserver_unlock();
+
+
+
+
+
+
+
+	if ( wlserver.bCursorHidden )
+	{
+		const uint64_t now = get_time_in_nanos();
+		if ( now - m_ulLastPointerQuery < 50'000'000ul )
+			return;
+		m_ulLastPointerQuery = now;
+	}
+	Window root_ret, child_ret;
+	int root_x = m_x, root_y = m_y, win_x = 0, win_y = 0;
+	unsigned int mask;
+	XQueryPointer( m_ctx->dpy, DefaultRootWindow( m_ctx->dpy ),
+	               &root_ret, &child_ret,
+	               &root_x, &root_y,
+	               &win_x, &win_y,
+	               &mask );
+
+	if ( root_x != m_x || root_y != m_y )
+	{
+		m_x = root_x;
+		m_y = root_y;
+		wlserver.ulLastMovedCursorTime = get_time_in_nanos();
+		wlserver.bCursorHidden = !wlserver.bCursorHasImage;
+		hasRepaintNonBasePlane = true;
+	}
 }
+
+void MouseCursor::QueryRootPosition( int *pX, int *pY )
+{
+	Window root_ret, child_ret;
+	int win_x = 0, win_y = 0;
+	unsigned int mask;
+	*pX = m_x;
+	*pY = m_y;
+	XQueryPointer( m_ctx->dpy, DefaultRootWindow( m_ctx->dpy ), &root_ret, &child_ret, pX, pY, &win_x, &win_y, &mask );
+}
+
+static bool s_bFollowClientPointer = false;
+static bool relative_mouse_forced();
 
 void MouseCursor::checkSuspension()
 {
@@ -2046,7 +2127,12 @@ void MouseCursor::checkSuspension()
 	if ( ShouldDrawCursor() )
 	{
 		const bool suspended = int64_t( get_time_in_nanos() ) - int64_t( wlserver.ulLastMovedCursorTime ) > int64_t( cursorHideTime );
-		if (!wlserver.bCursorHidden && suspended) {
+		if ( relative_mouse_forced() && wlserver.bCursorHidden )
+		{
+			wlserver.bCursorHidden = false;
+			hasRepaintNonBasePlane = true;
+		}
+		if (!wlserver.bCursorHidden && suspended && !relative_mouse_forced()) {
 			wlserver.bCursorHidden = true;
 
 			steamcompmgr_win_t *window = m_ctx->focus.inputFocusWindow;
@@ -2353,7 +2439,7 @@ void MouseCursor::GetDesiredSize( int& nWidth, int &nHeight )
 
 void MouseCursor::paint(steamcompmgr_win_t *window, steamcompmgr_win_t *fit, struct FrameInfo_t *frameInfo)
 {
-	if ( m_imageEmpty || wlserver.bCursorHidden )
+	if ( !gamescope::CursorImageShouldBePainted( m_imageEmpty, wlserver.bCursorHidden ) )
 		return;
 
 	int winX = x();
@@ -2473,6 +2559,7 @@ paint_cached_base_layer(const gamescope::Rc<commit_t>& commit, const BaseLayerIn
 
 	layer->tex = commit->GetTexture( base.eUpscaleFilter, base.eUpscaleScaler, layer->colorspace );
 	layer->filter = base.filter;
+	layer->pProducerFence = layer->tex == commit->vulkanTex ? commit->pProducerFence : nullptr;
 	if ( layer->tex == commit->vulkanTex )
 	{
 		if ( base.uOutputWidth == currentOutputWidth && base.uOutputHeight == currentOutputHeight )
@@ -2584,6 +2671,7 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
 	layer->filter = ( flags & PaintWindowFlag::NoFilter ) ? GamescopeUpscaleFilter::LINEAR : frameInfo->eUpscaleFilter;
 
 	layer->tex = lastCommit->GetTexture( layer->filter, frameInfo->eUpscaleScaler, layer->colorspace );
+	layer->pProducerFence = layer->tex == lastCommit->vulkanTex ? lastCommit->pProducerFence : nullptr;
 
 	if ( flags & PaintWindowFlag::NoScale )
 	{
@@ -3023,25 +3111,247 @@ static void paint_pipewire()
 #endif
 
 gamescope::ConVar<int> cv_cursor_composite{ "cursor_composite", 1, "0 = Never composite a cursor. 1 = Composite cursor when not nested. 2 = Always composite a cursor manually" };
+static gamescope::ConVar<int> cv_relative_mouse( "relative_mouse", 0,
+"0 = Leave it to the game and the nested hints. 1 = Send host pointer motion as relative movement, for games that confine the cursor and warp it back to read movement. 2 = Never go relative." );
+static bool relative_mouse_forced()
+{
+	return cv_relative_mouse.Get() == 1 || s_bFollowClientPointer;
+}
+
+static void update_client_pointer_follow( global_focus_t *pFocus, bool bAllowed )
+{
+	static int s_nAwayFrames = 0;
+	static int s_nQuietFrames = 0;
+	static uint64_t s_ulLastAway = 0;
+	static double s_flLastX = 0.0;
+	static double s_flLastY = 0.0;
+
+	int nClientX = 0;
+	int nClientY = 0;
+	if ( bAllowed && pFocus->cursor )
+		pFocus->cursor->QueryRootPosition( &nClientX, &nClientY );
+	else
+		bAllowed = false;
+
+	steamcompmgr_win_t *pInputWindow = pFocus->inputFocusWindow;
+	if ( pInputWindow && pInputWindow->type == steamcompmgr_win_type_t::XWAYLAND )
+	{
+		nClientX -= pInputWindow->xwayland().a.x;
+		nClientY -= pInputWindow->xwayland().a.y;
+	}
+
+	wlserver_lock();
+	const double flX = wlserver.mouse_surface_cursorx;
+	const double flY = wlserver.mouse_surface_cursory;
+	if ( s_bFollowClientPointer && !wlserver.bFollowClientPointer )
+	{
+		s_nAwayFrames = 0;
+		s_bFollowClientPointer = false;
+	}
+	if ( !bAllowed )
+	{
+		s_nAwayFrames = 0;
+		s_bFollowClientPointer = false;
+		wlserver.bFollowClientPointer = false;
+	}
+	else if ( !s_bFollowClientPointer )
+	{
+		const bool bMoved = flX != s_flLastX || flY != s_flLastY;
+		if ( bMoved && ( std::abs( nClientX - flX ) > 48.0 || std::abs( nClientY - flY ) > 48.0 ) )
+		{
+			const uint64_t ulNow = get_time_in_nanos();
+			if ( ulNow - s_ulLastAway > 500'000'000ul )
+				s_nAwayFrames = 0;
+			s_ulLastAway = ulNow;
+			s_nAwayFrames++;
+		}
+
+		if ( s_nAwayFrames >= 3 )
+		{
+			s_nAwayFrames = 0;
+			s_nQuietFrames = 0;
+			s_bFollowClientPointer = true;
+			wlserver.bFollowClientPointer = true;
+			wlserver.flFollowDX = 0.0;
+			wlserver.flFollowDY = 0.0;
+			wlserver_mousewarp( nClientX, nClientY, 0, true );
+		}
+	}
+	else
+	{
+		const bool bWarped = std::abs( nClientX - flX ) > 2.0 || std::abs( nClientY - flY ) > 2.0;
+		const double flDX = std::trunc( wlserver.flFollowDX );
+		const double flDY = std::trunc( wlserver.flFollowDY );
+		if ( bWarped )
+			s_nQuietFrames = 0;
+		else if ( flDX != 0.0 || flDY != 0.0 )
+			s_nQuietFrames++;
+
+		if ( flDX != 0.0 || flDY != 0.0 || bWarped )
+		{
+			wlserver.flFollowDX -= flDX;
+			wlserver.flFollowDY -= flDY;
+			wlserver_mousewarp( nClientX, nClientY, 0, true );
+			if ( flDX != 0.0 || flDY != 0.0 )
+				wlserver_mousewarp( nClientX + flDX, nClientY + flDY, 0, true );
+		}
+
+		if ( s_nQuietFrames >= 60 )
+		{
+			s_bFollowClientPointer = false;
+			wlserver.bFollowClientPointer = false;
+		}
+	}
+	s_flLastX = wlserver.mouse_surface_cursorx;
+	s_flLastY = wlserver.mouse_surface_cursory;
+	wlserver_unlock();
+}
+
+struct PointerHold
+{
+	int nAwayFrames = 0;
+	int nFreeFrames = 0;
+	uint64_t ulFirstAway = 0;
+	bool bHeld = false;
+};
+
+static bool pointer_hold_step( PointerHold &state, bool bConstrained, double flSeatDX, double flSeatDY, double flPointerDX, double flPointerDY, uint64_t ulNow )
+{
+	if ( !bConstrained )
+	{
+		state = PointerHold{};
+		return false;
+	}
+
+	const double flSeat = std::max( std::abs( flSeatDX ), std::abs( flSeatDY ) );
+	if ( flSeat < 4.0 )
+		return state.bHeld;
+
+	const double flMiss = std::max( std::abs( flSeatDX - flPointerDX ), std::abs( flSeatDY - flPointerDY ) );
+	if ( flMiss > flSeat * 0.75 )
+	{
+		if ( state.nAwayFrames == 0 || ulNow - state.ulFirstAway > 500'000'000ul )
+		{
+			state.nAwayFrames = 0;
+			state.ulFirstAway = ulNow;
+		}
+		state.nFreeFrames = 0;
+		if ( ++state.nAwayFrames >= 3 )
+			state.bHeld = true;
+	}
+	else if ( state.bHeld && ++state.nFreeFrames >= 30 )
+	{
+		state = PointerHold{};
+	}
+
+	return state.bHeld;
+}
+
+static double pointer_reach( int nFrom, double flDelta, int nSize )
+{
+	return std::clamp( nFrom + flDelta, 0.0, double( std::max( nSize - 1, 0 ) ) ) - nFrom;
+}
+
+static bool s_bPointerHeld = false;
+
+static void update_pointer_hold( global_focus_t *pFocus, bool bConstrained, bool bHinted )
+{
+	static PointerHold s_Hold;
+	static bool s_bTracking = false;
+	static double s_flSeatX = 0.0;
+	static double s_flSeatY = 0.0;
+	static int s_nRootX = 0;
+	static int s_nRootY = 0;
+	static bool s_bHinted = false;
+	static const steamcompmgr_win_t *s_pWindow = nullptr;
+	static const struct wlr_pointer_constraint_v1 *s_pConstraint = nullptr;
+	static uint64_t s_ulTouchDownWarps = 0;
+
+	wlserver_lock();
+	const double flX = wlserver.mouse_surface_cursorx;
+	const double flY = wlserver.mouse_surface_cursory;
+	const double flSentX = wlserver.flSentDX;
+	const double flSentY = wlserver.flSentDY;
+	const struct wlr_pointer_constraint_v1 *pConstraint = wlserver.GetCursorConstraint();
+	wlserver.flSentDX = 0.0;
+	wlserver.flSentDY = 0.0;
+	const uint64_t ulTouchDownWarps = wlserver.ulTouchDownWarps;
+	wlserver_unlock();
+
+	const bool bTouchDown = ulTouchDownWarps != s_ulTouchDownWarps;
+	s_ulTouchDownWarps = ulTouchDownWarps;
+
+	if ( !bConstrained || !pFocus->cursor )
+	{
+		s_bTracking = false;
+		s_bHinted = false;
+		s_bPointerHeld = pointer_hold_step( s_Hold, false, 0.0, 0.0, 0.0, 0.0, 0 );
+		return;
+	}
+
+	const steamcompmgr_win_t *pWindow = pFocus->inputFocusWindow;
+	if ( pWindow != s_pWindow || pConstraint != s_pConstraint )
+	{
+		s_bTracking = false;
+		s_bHinted = false;
+	}
+	s_pWindow = pWindow;
+	s_pConstraint = pConstraint;
+
+	if ( s_bTracking && bHinted && !s_bHinted )
+	{
+		s_Hold = PointerHold{};
+		s_Hold.bHeld = true;
+		s_bPointerHeld = true;
+	}
+	s_bHinted = bHinted;
+
+	double flDX = flX - s_flSeatX;
+	double flDY = flY - s_flSeatY;
+	if ( flDX == 0.0 && flDY == 0.0 )
+	{
+		flDX = flSentX;
+		flDY = flSentY;
+	}
+
+	if ( s_bTracking && flDX == 0.0 && flDY == 0.0 )
+		return;
+
+	int nRootX = 0;
+	int nRootY = 0;
+	pFocus->cursor->QueryRootPosition( &nRootX, &nRootY );
+
+	if ( !s_bTracking )
+	{
+		s_Hold = PointerHold{};
+		s_Hold.bHeld = bHinted;
+		s_bPointerHeld = bHinted;
+	}
+	else if ( !bTouchDown )
+	{
+		const xwayland_ctx_t *pCtx = pFocus->cursor->getCtx();
+		const double flReachX = pointer_reach( s_nRootX, flDX, pCtx->root_width );
+		const double flReachY = pointer_reach( s_nRootY, flDY, pCtx->root_height );
+		s_bPointerHeld = pointer_hold_step( s_Hold, true, flReachX, flReachY, nRootX - s_nRootX, nRootY - s_nRootY, get_time_in_nanos() );
+	}
+
+	s_bTracking = true;
+	s_flSeatX = flX;
+	s_flSeatY = flY;
+	s_nRootX = nRootX;
+	s_nRootY = nRootY;
+}
+
 bool ShouldDrawCursor()
 {
-	if ( cv_cursor_composite == 2 )
-		return true;
-
-	if ( cv_cursor_composite == 0 )
-		return false;
-
-	if ( g_bForceRelativeMouse )
+	if ( relative_mouse_forced() )
 		return true;
 
 	global_focus_t *pFocus = GetCurrentFocus();
-	if ( !pFocus )
-		return false;
-
-	if ( !pFocus->GetNestedHints() )
-		return true;
-
-	return pFocus->GetNestedHints()->ShouldPaintCursor();
+	gamescope::INestedHints *pNestedHints = pFocus ? pFocus->GetNestedHints() : nullptr;
+	return gamescope::CursorShouldBeComposited( cv_cursor_composite.Get(), g_bForceRelativeMouse,
+	                                             pFocus != nullptr, pNestedHints != nullptr,
+	                                             pNestedHints && pNestedHints->ShouldPaintCursor() );
 }
 
 static void ForwardVROverlayTargets()
@@ -4193,6 +4503,21 @@ static bool is_same_app_override_decoration( steamcompmgr_win_t *candidate, stea
 		( candidate->hwndStyleEx & uDecorationStyle ) == uDecorationStyle;
 }
 
+// Windows keeps a topmost window above every window that is neither topmost nor owned by it,
+// so another process's splash cannot cover a topmost sign-in (the EA app's, over its Steam launcher).
+static bool is_stacked_below_focus( steamcompmgr_win_t *candidate, steamcompmgr_win_t *focus )
+{
+	if ( candidate->pid <= 0 || focus->pid <= 0 || candidate->pid == focus->pid ||
+		 !candidate->hasHwndStyleEx || !focus->hasHwndStyleEx )
+		return false;
+
+	if ( candidate->type == steamcompmgr_win_type_t::XWAYLAND && focus->type == steamcompmgr_win_type_t::XWAYLAND &&
+		 candidate->xwayland().transientFor == focus->xwayland().id )
+		return false;
+
+	return ( focus->hwndStyleEx & WS_EX_TOPMOST ) && !( candidate->hwndStyleEx & WS_EX_TOPMOST );
+}
+
 static bool is_good_override_candidate( steamcompmgr_win_t *override, steamcompmgr_win_t* focus )
 {
 	// Some Chrome/Edge dropdowns (ie. FH5 xbox login) will automatically close themselves if you
@@ -4206,6 +4531,9 @@ static bool is_good_override_candidate( steamcompmgr_win_t *override, steamcompm
 	// Non-interactive same-app helpers get painted as decorations instead.
 	// Other same-app cross-process popups still need the override's input path.
 	if ( is_same_app_override_decoration( override, focus ) )
+		return false;
+
+	if ( is_stacked_below_focus( override, focus ) )
 		return false;
 
 	if ( override->pid != focus->pid && !windows_share_app( override, focus ) )
@@ -4366,6 +4694,23 @@ pick_primary_focus_and_override(
 		}
 
 found:;
+	}
+
+	static const uint32_t s_fallbackAppID = []() {
+		const char *e = getenv( "GAMESCOPE_FALLBACK_APPID" );
+		return e ? (uint32_t)strtoul( e, nullptr, 0 ) : 0u;
+	}();
+	if ( !focus && s_fallbackAppID )
+	{
+		for ( steamcompmgr_win_t *fallback_window : vecPossibleFocusWindows )
+		{
+			if ( fallback_window->appID == s_fallbackAppID )
+			{
+				focus = fallback_window;
+				localGameFocused = true;
+				break;
+			}
+		}
 	}
 
 	if ( !focus && ( !globalFocus || !controlledFocus ) )
@@ -4573,6 +4918,97 @@ static void set_wm_state( xwayland_ctx_t *ctx, Window win, uint32_t state )
 				sizeof(wmState) / sizeof(wmState[0]));
 }
 
+static bool
+window_offers_frame_controls( xwayland_ctx_t *ctx, steamcompmgr_win_t *w )
+{
+	static constexpr unsigned long k_ulMotifFunctions = 1ul << 0;
+	static constexpr unsigned long k_ulMotifMinimize = 1ul << 3;
+	static constexpr unsigned long k_ulMotifMaximize = 1ul << 4;
+	static constexpr unsigned long k_ulMotifDecorations = 1ul << 1;
+
+	Atom type;
+	int format;
+	unsigned long nitems;
+	unsigned long bytesAfter;
+	unsigned char *data = nullptr;
+	if ( XGetWindowProperty( ctx->dpy, w->xwayland().id, ctx->atoms.motifWMHintsAtom, 0, 3, false,
+			AnyPropertyType, &type, &format, &nitems, &bytesAfter, &data ) != Success )
+		return false;
+
+	bool bControls = false;
+	if ( data && format == 32 && nitems >= 3 )
+	{
+		const long *hints = (const long *)data;
+		bControls = ( ( hints[0] & k_ulMotifFunctions ) && ( hints[1] & ( k_ulMotifMinimize | k_ulMotifMaximize ) ) ) ||
+			( ( hints[0] & k_ulMotifDecorations ) && hints[2] );
+	}
+	if ( data )
+		XFree( data );
+	return bControls;
+}
+
+static void
+apply_game_window_mode( global_focus_t *pFocus )
+{
+	static constexpr int k_nSmallestFollowedWindow = 64;
+
+	steamcompmgr_win_t *w = pFocus->focusWindow;
+	if ( !g_bFollowGameWindowMode || !pFocus->GetNestedHints() || !w || w->type != steamcompmgr_win_type_t::XWAYLAND )
+		return;
+
+	xwayland_ctx_t *ctx = w->xwayland().ctx;
+	const XWindowAttributes &a = w->xwayland().a;
+	if ( a.width < k_nSmallestFollowedWindow || a.height < k_nSmallestFollowedWindow )
+		return;
+
+	const bool bCoversScreen = a.x == 0 && a.y == 0 && a.width >= ctx->root_width && a.height >= ctx->root_height;
+	const bool bFullscreen = w->isFullscreen || ( w->appID && bCoversScreen && !window_offers_frame_controls( ctx, w ) );
+	pFocus->GetNestedHints()->SetWindowMode( bFullscreen, a.width, a.height );
+}
+
+static void
+fit_root_to_focus_window( xwayland_ctx_t *ctx )
+{
+	steamcompmgr_win_t *w = ctx->focus.focusWindow;
+	const bool bGame = w && !window_is_steam( w );
+	const int nWindowX = bGame ? w->xwayland().a.x : 0;
+	const int nWindowY = bGame ? w->xwayland().a.y : 0;
+	const int nWindowWidth = bGame ? w->xwayland().a.width : 0;
+	const int nWindowHeight = bGame ? w->xwayland().a.height : 0;
+	const int nBaseWidth = ctx->nFitRestoreWidth ? ctx->nFitRestoreWidth : ctx->root_width;
+	const int nBaseHeight = ctx->nFitRestoreWidth ? ctx->nFitRestoreHeight : ctx->root_height;
+	const bool bCoversBase = nWindowX == 0 && nWindowY == 0 && nWindowWidth >= nBaseWidth && nWindowHeight >= nBaseHeight;
+	const bool bPlausible = nWindowWidth <= 8192 && nWindowHeight <= 8192;
+
+	int nWidth = 0;
+	int nHeight = 0;
+	if ( bGame && bCoversBase && bPlausible && ( nWindowWidth > nBaseWidth || nWindowHeight > nBaseHeight ) )
+	{
+		if ( !ctx->nFitRestoreWidth )
+		{
+			ctx->nFitRestoreWidth = ctx->root_width;
+			ctx->nFitRestoreHeight = ctx->root_height;
+		}
+		nWidth = nWindowWidth;
+		nHeight = nWindowHeight;
+	}
+	else if ( ctx->nFitRestoreWidth && nWindowWidth <= ctx->nFitRestoreWidth && nWindowHeight <= ctx->nFitRestoreHeight )
+	{
+		nWidth = ctx->nFitRestoreWidth;
+		nHeight = ctx->nFitRestoreHeight;
+		ctx->nFitRestoreWidth = 0;
+		ctx->nFitRestoreHeight = 0;
+	}
+
+	if ( !nWidth || ( nWidth == ctx->root_width && nHeight == ctx->root_height ) )
+		return;
+
+	ctx->bFitPending = true;
+	wlserver_lock();
+	wlserver_set_xwayland_server_mode( ctx->xwayland_server->get_index(), nWidth, nHeight, g_nOutputRefresh );
+	wlserver_unlock();
+}
+
 void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win_t* > &vecPossibleFocusWindows )
 {
 	xwayland_ctx_t *ctx = this;
@@ -4647,6 +5083,8 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 		inputFocus = ctx->focus.focusWindow;
 	}
 
+	fit_root_to_focus_window( ctx );
+
 	if ( ctx->focus.focusWindow )
 	{
 		if ( prevFocusWindow != ctx->focus.focusWindow )
@@ -4656,6 +5094,7 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 			/* Some games (e.g. DOOM Eternal) don't react well to being put back as
 			* iconic, so never do that. Only take them out of iconic. */
 			set_wm_state( ctx, id, ICCCM_NORMAL_STATE );
+			ctx->focus.focusWindow->iconifyRequested = false;
 
 			gpuvis_trace_printf( "determine_and_apply_focus focus %lu", id );
 
@@ -4742,6 +5181,19 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 	// Fixes dropdowns in Steam CEF.
 	if ( keyboardFocusWindow && ctx->currentKeyboardFocusWindow && find_win( ctx, ctx->currentKeyboardFocusWindow ) == keyboardFocusWin )
 		keyboardFocusWindow = ctx->currentKeyboardFocusWindow;
+
+
+
+
+
+
+	if ( inputFocus == ctx->focus.focusWindow && ctx->focus.focusWindow->iconifyRequested )
+	{
+		ctx->focus.focusWindow->iconifyRequested = false;
+		xwm_log.infof( "restoring iconified focus window 0x%lx as input returns to it", ctx->focus.focusWindow->xwayland().id );
+		set_wm_state( ctx, ctx->focus.focusWindow->xwayland().id, ICCCM_NORMAL_STATE );
+		ctx->currentKeyboardFocusWindow = None;
+	}
 
 	if ( ctx->focus.inputFocusWindow != inputFocus ||
 		ctx->focus.inputFocusMode != inputFocus->inputFocusMode ||
@@ -4898,7 +5350,7 @@ void xwayland_ctx_t::DetermineAndApplyFocus( const std::vector< steamcompmgr_win
 				fs_width  = ctx->root_width * steam_height_scale;
 			}
 
-			if ( w->GetGeometry().nWidth != fs_width || w->GetGeometry().nHeight != fs_height || globalScaleRatio != 1.0f )
+			if ( !ctx->bFitPending && ( w->GetGeometry().nWidth != fs_width || w->GetGeometry().nHeight != fs_height || globalScaleRatio != 1.0f ) )
 				XResizeWindow(ctx->dpy, ctx->focus.focusWindow->xwayland().id, fs_width, fs_height);
 		}
 		else
@@ -5353,7 +5805,16 @@ determine_and_apply_focus( global_focus_t *pFocus )
 
 				if ( win_surface(pFocus->inputFocusWindow) != nullptr && pFocus->cursor )
 				{
-					wlserver_mousefocus( pFocus->inputFocusWindow->main_surface(), pFocus->cursor->x(), pFocus->cursor->y() );
+					int nEnterX = pFocus->cursor->x();
+					int nEnterY = pFocus->cursor->y();
+					// A window reset to the corner below must not first be entered under the cursor:
+					// a page that loads during the reset keeps that position as its hover.
+					if ( pFocus->inputFocusWindow->GetFocus()->bResetToCorner )
+					{
+						nEnterX = pFocus->inputFocusWindow->GetGeometry().nWidth - 1;
+						nEnterY = pFocus->inputFocusWindow->GetGeometry().nHeight - 1;
+					}
+					wlserver_mousefocus( pFocus->inputFocusWindow->main_surface(), nEnterX, nEnterY );
 					focus_log.debugf( "Setting mouse focus to: %s (%x)", pFocus->inputFocusWindow->debug_name(), pFocus->inputFocusWindow->id() );
 				}
 
@@ -5376,7 +5837,8 @@ determine_and_apply_focus( global_focus_t *pFocus )
 			if ( pFocus->inputFocusWindow->GetFocus()->bResetToCorner )
 			{
 				wlserver_lock();
-				wlserver_mousewarp( pFocus->inputFocusWindow->GetGeometry().nWidth / 2, pFocus->inputFocusWindow->GetGeometry().nHeight / 2, 0, true );
+				wlserver.mouse_surface_cursorx = pFocus->inputFocusWindow->GetGeometry().nWidth / 2;
+				wlserver.mouse_surface_cursory = pFocus->inputFocusWindow->GetGeometry().nHeight / 2;
 				wlserver_fake_mouse_pos( pFocus->inputFocusWindow->GetGeometry().nWidth - 1, pFocus->inputFocusWindow->GetGeometry().nHeight - 1 );
 				wlserver_unlock();
 			}
@@ -5512,6 +5974,7 @@ determine_and_apply_focus( global_focus_t *pFocus )
 		if ( pFocus->focusWindow )
 		{
 			pFocus->GetNestedHints()->SetVisible( true );
+			apply_game_window_mode( pFocus );
 			if ( previousLocalFocus.focusWindow != pFocus->focusWindow )
 			{
 				pFocus->GetNestedHints()->SetTitle( pFocus->focusWindow->title );
@@ -5778,6 +6241,7 @@ map_win(xwayland_ctx_t* ctx, Window id, unsigned long sequence)
 	w->isSteamStreamingClient = get_prop(ctx, w->xwayland().id, ctx->atoms.steamStreamingClientAtom, 0);
 	w->isSteamStreamingClientVideo = get_prop(ctx, w->xwayland().id, ctx->atoms.steamStreamingClientVideoAtom, 0);
 	w->steamAppID = get_prop(ctx, w->xwayland().id, ctx->atoms.gameAtom, 0);
+	w->hwndStyleEx = get_prop(ctx, w->xwayland().id, ctx->atoms.wineHwndStyleEx, 0, &w->hasHwndStyleEx);
 
 	if ( steamMode == true )
 	{
@@ -6128,6 +6592,7 @@ configure_win(xwayland_ctx_t *ctx, XConfigureEvent *ce)
 	{
 		if (ce->window == ctx->root)
 		{
+			ctx->bFitPending = false;
 			ctx->root_width = ce->width;
 			ctx->root_height = ce->height;
 			MakeFocusDirty();
@@ -6340,6 +6805,13 @@ damage_win(xwayland_ctx_t *ctx, XDamageNotifyEvent *de)
 	if (!w)
 		return;
 
+	global_focus_t *pTraceFocus = GetCurrentFocus();
+	droiddeck::frame_trace::RecordWindow(
+		droiddeck::frame_trace::Event::X11Damage,
+		droiddeck::frame_trace::Event::X11DamageCurrent,
+		droiddeck::frame_trace::Event::X11DamageOther,
+		pTraceFocus != nullptr && pTraceFocus->focusWindow == w );
+
 	if (w->IsAnyOverlay() && !w->opacity)
 		return;
 
@@ -6498,6 +6970,12 @@ handle_system_tray_opcode(xwayland_ctx_t *ctx, XClientMessageEvent *ev)
 	}
 }
 
+static bool
+opacity_changes_focus_candidacy( unsigned int oldOpacity, unsigned int newOpacity )
+{
+	return ( oldOpacity > TRANSLUCENT ) != ( newOpacity > TRANSLUCENT );
+}
+
 /* See http://tronche.com/gui/x/icccm/sec-4.html#s-4.1.4 */
 static void
 handle_wm_change_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessageEvent *ev)
@@ -6507,6 +6985,8 @@ handle_wm_change_state(xwayland_ctx_t *ctx, steamcompmgr_win_t *w, XClientMessag
 	if (state == ICCCM_ICONIC_STATE) {
 		xwm_log.debugf("Faking WM_CHANGE_STATE to ICONIC for window 0x%lx", w->xwayland().id);
 		set_wm_state( ctx, w->xwayland().id, ICCCM_ICONIC_STATE );
+		w->iconifyRequested = true;
+		MakeFocusDirty();
 	} else {
 		xwm_log.debugf("Unhandled WM_CHANGE_STATE to %ld for window 0x%lx", state, w->xwayland().id);
 	}
@@ -6739,6 +7219,19 @@ init_runtime_info()
 	update_runtime_info();
 }
 
+static uint64_t limiter_latch_target( uint64_t ulPreviousTarget, uint64_t ulLatched, uint64_t ulLimitedCycle, uint64_t ulRefreshCycle )
+{
+	const uint64_t ulTarget = ulPreviousTarget + ulLimitedCycle;
+	const bool bLate = ulTarget + ulRefreshCycle * 3 / 4 < ulLatched;
+	const bool bEarly = ulTarget > ulLatched + ulRefreshCycle;
+	return ( bLate || bEarly ) ? ulLatched : ulTarget;
+}
+
+static bool limiter_holds_vblank( uint64_t ulTarget, uint64_t ulNow, uint64_t ulLimitedCycle, uint64_t ulRefreshCycle )
+{
+	return ulNow + ulRefreshCycle / 2 < ulTarget + ulLimitedCycle;
+}
+
 static void
 steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 {
@@ -6756,6 +7249,9 @@ steamcompmgr_flush_frame_done( steamcompmgr_win_t *w )
 		w->receivedDoneCommit = false;
 
 		w->last_commit_first_latch_time = timespec_to_nanos(now);
+
+		w->limiter_latch_target_time = limiter_latch_target( w->limiter_latch_target_time, w->last_commit_first_latch_time,
+			g_SteamCompMgrLimitedAppRefreshCycle, g_SteamCompMgrAppRefreshCycle );
 
 		// Acknowledge commit once.
 		wlserver_lock();
@@ -6807,10 +7303,18 @@ static bool steamcompmgr_should_vblank_window( bool bShouldLimitFPS, uint64_t vb
 	{
 		if ( g_nSteamCompMgrTargetFPS && bShouldLimitFPS && nRefreshHz > nTargetFPS )
 		{
-			int nVblankDivisor = nRefreshHz / nTargetFPS;
+			if ( w && now )
+			{
+				if ( limiter_holds_vblank( w->limiter_latch_target_time, now, g_SteamCompMgrLimitedAppRefreshCycle, g_SteamCompMgrAppRefreshCycle ) )
+					bSendCallback = false;
+			}
+			else
+			{
+				int nVblankDivisor = nRefreshHz / nTargetFPS;
 
-			if ( vblank_idx % nVblankDivisor != 0 )
-				bSendCallback = false;
+				if ( vblank_idx % nVblankDivisor != 0 )
+					bSendCallback = false;
+			}
 		}
 	}
 
@@ -6843,6 +7347,8 @@ static inline float santitize_float( float f )
 static void
 handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 {
+	if (ev->atom == ctx->atoms.motifWMHintsAtom)
+		MakeFocusDirty();
 	/* check if Trans property was changed */
 	if (ev->atom == ctx->atoms.opacityAtom)
 	{
@@ -6854,7 +7360,13 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 
 			if (newOpacity != w->opacity)
 			{
+				const bool bFocusCandidacyChanged = opacity_changes_focus_candidacy( w->opacity, newOpacity );
 				w->opacity = newOpacity;
+
+				if ( bFocusCandidacyChanged )
+				{
+					MakeFocusDirty();
+				}
 
 				if ( gameFocused && ( w == ctx->focus.overlayWindow || w == ctx->focus.notificationWindow ) )
 				{
@@ -7459,6 +7971,14 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 		{
 			g_ColorMgmt.pending.outputVirtualWhite.x = santitize_float( bit_cast<float>( user_vec[0] ) );
 			g_ColorMgmt.pending.outputVirtualWhite.y = santitize_float( bit_cast<float>( user_vec[1] ) );
+#if defined(__aarch64__)
+
+
+
+			float x = g_ColorMgmt.pending.outputVirtualWhite.x;
+			if ( x >= 0.25f && x <= 0.55f && g_ColorMgmt.pending.outputVirtualWhite.y <= 0.01f )
+				g_ColorMgmt.pending.outputVirtualWhite.y = -3.0f * x * x + 2.87f * x - 0.275f;
+#endif
 		}
 		else
 		{
@@ -7478,6 +7998,19 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 		uint32_t val = get_prop( ctx, ctx->root, ctx->atoms.gamescopeSDRInputGain, 0 );
 		if ( set_sdr_input_gain( bit_cast<float>(val) ) )
 			hasRepaint = true;
+	}
+	if ( ev->atom == ctx->atoms.gamescopeRestoreFocusWindow )
+	{
+
+
+		if ( ctx->focus.focusWindow && get_prop( ctx, ctx->root, ctx->atoms.gamescopeRestoreFocusWindow, 0 ) )
+		{
+			xwm_log.infof( "restore requested for focus window 0x%lx", ctx->focus.focusWindow->xwayland().id );
+			ctx->focus.focusWindow->iconifyRequested = false;
+			set_wm_state( ctx, ctx->focus.focusWindow->xwayland().id, ICCCM_NORMAL_STATE );
+			ctx->currentKeyboardFocusWindow = None;
+			MakeFocusDirty();
+		}
 	}
 	if ( ev->atom == ctx->atoms.gamescopeForceWindowsFullscreen )
 	{
@@ -7516,9 +8049,17 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
 		}
 
 		nightmode_t nightmode;
+
+		#if defined (__aarch64__)
+		nightmode.amount = vec[0];
+		nightmode.hue = 25.0f / 360.0f;
+		nightmode.saturation = vec[1];
+		#else
 		nightmode.amount = vec[0];
 		nightmode.hue = vec[1];
 		nightmode.saturation = vec[2];
+		#endif
+
 
 		if ( set_color_nightmode( nightmode ) )
 			hasRepaint = true;
@@ -7880,6 +8421,12 @@ bool handle_done_commit( steamcompmgr_win_t *w, xwayland_ctx_t *ctx, uint64_t co
 
 		if ( w->commit_queue[ j ]->commitID == commitID )
 		{
+			global_focus_t *pTraceFocus = GetCurrentFocus();
+			droiddeck::frame_trace::RecordWindow(
+				droiddeck::frame_trace::Event::CommitDone,
+				droiddeck::frame_trace::Event::CommitDoneCurrent,
+				droiddeck::frame_trace::Event::CommitDoneOther,
+				pTraceFocus != nullptr && pTraceFocus->focusWindow == w );
 			gpuvis_trace_printf( "commit %lu done", w->commit_queue[ j ]->commitID );
 			w->commit_queue[ j ]->done = true;
 			w->commit_queue[ j ]->earliest_present_time = earliestPresentTime;
@@ -7920,14 +8467,24 @@ bool handle_done_commit( steamcompmgr_win_t *w, xwayland_ctx_t *ctx, uint64_t co
 				if ( ( w == pFocus->externalOverlayWindow && w->opacity != TRANSLUCENT ) &&
 				     ( GetBackend()->GetCurrentConnector() && !GetBackend()->GetCurrentConnector()->IsVRRActive() ) )
 				{
-					hasRepaintNonBasePlane = true;
+					if ( cv_external_overlay_hold_cycles > 0 )
+						hasRepaintExternalOverlay = true;
+					else
+						hasRepaintNonBasePlane = true;
 				}
 
 				// If this is the main plane, repaint
 				if ( w == pFocus->focusWindow && !w->isSteamStreamingClient )
 				{
 					if ( !cv_paint_debug_pause_base_plane )
+					{
 						pFocus->HeldCommits[ HELD_COMMIT_BASE ] = w->commit_queue[ j ];
+						droiddeck::frame_trace::RecordWindow(
+							droiddeck::frame_trace::Event::BaseLatched,
+							droiddeck::frame_trace::Event::BaseLatchedCurrent,
+							droiddeck::frame_trace::Event::BaseLatchedOther,
+							pFocus == GetCurrentFocus() );
+					}
 					hasRepaint = true;
 
 					pFocus->pFocusWindowEngine = w->engineName;
@@ -7973,7 +8530,7 @@ bool handle_done_commit( steamcompmgr_win_t *w, xwayland_ctx_t *ctx, uint64_t co
 // TODO: Merge these two functions.
 void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vblank_idx )
 {
-	std::lock_guard<std::mutex> lock( ctx->doneCommits.listCommitsDoneLock );
+	std::lock_guard<std::mutex> lock( ctx->doneCommits->listCommitsDoneLock );
 
 	uint64_t next_refresh_time = g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank;
 
@@ -7990,7 +8547,7 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
 	uint64_t now = get_time_in_nanos();
 
 	// very fast loop yes
-	for ( auto& entry : ctx->doneCommits.listCommitsDone )
+	for ( auto& entry : ctx->doneCommits->listCommitsDone )
 	{
 		steamcompmgr_win_t *entry_win = nullptr;
 		for ( steamcompmgr_win_t *w = ctx->list; w; w = w->xwayland().next )
@@ -8030,12 +8587,12 @@ void handle_done_commits_xwayland( xwayland_ctx_t *ctx, bool vblank, uint64_t vb
 		}
 	}
 
-	ctx->doneCommits.listCommitsDone.swap( commits_before_their_time );
+	ctx->doneCommits->listCommitsDone.swap( commits_before_their_time );
 }
 
 void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 {
-	std::lock_guard<std::mutex> lock( g_steamcompmgr_xdg_done_commits.listCommitsDoneLock );
+	std::lock_guard<std::mutex> lock( g_steamcompmgr_xdg_done_commits->listCommitsDoneLock );
 
 	uint64_t next_refresh_time = g_SteamCompMgrVBlankTime.schedule.ulTargetVBlank;
 
@@ -8052,7 +8609,7 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 	uint64_t now = get_time_in_nanos();
 
 	// very fast loop yes
-	for ( auto& entry : g_steamcompmgr_xdg_done_commits.listCommitsDone )
+	for ( auto& entry : g_steamcompmgr_xdg_done_commits->listCommitsDone )
 	{
 		steamcompmgr_win_t *entry_win = nullptr;
 		for (const auto& xdg_win : g_steamcompmgr_xdg_wins)
@@ -8092,7 +8649,7 @@ void handle_done_commits_xdg( bool vblank, uint64_t vblank_idx )
 		}
 	}
 
-	g_steamcompmgr_xdg_done_commits.listCommitsDone.swap( commits_before_their_time );
+	g_steamcompmgr_xdg_done_commits->listCommitsDone.swap( commits_before_their_time );
 }
 
 gamescope::ConVar<bool> cv_mangoapp_use_output_timing{ "mangoapp_use_output_timing", true };
@@ -8259,8 +8816,46 @@ static TempUpscaleImage_t *GetTempUpscaleImage( global_focus_t *pFocus, uint32_t
 
 gamescope::ConVar<bool> cv_surface_update_force_only_current_surface( "surface_update_force_only_current_surface", false, "Force updates to apply only to the current surface, ignoring commits for other surfaces." );
 
-void update_wayland_res(CommitDoneList_t *doneCommits, steamcompmgr_win_t *w, ResListEntry_t& reslistentry)
+static bool droiddeck_hud_frames_wanted();
+
+gamescope::ConVar<bool> cv_commit_ready_check( "commit_ready_check", true, "Check a new commit's fence at import; a finished frame is marked done in the same pass instead of through the image waiter." );
+
+// Set when update_wayland_res marks a commit done itself, so the main loop handles it in the same pass.
+static bool s_bXwaylandCommitsDoneAtImport = false;
+static bool s_bXdgCommitsDoneAtImport = false;
+
+static bool commit_fence_ready_now( int nFd )
 {
+	struct pollfd pfd = { .fd = nFd, .events = POLLIN, .revents = 0 };
+	return poll( &pfd, 1, 0 ) == 1 && ( pfd.revents & POLLIN );
+}
+
+static void note_commit_fence( bool bReadyAtImport )
+{
+	droiddeck::frame_trace::Record( bReadyAtImport ? droiddeck::frame_trace::Event::FenceReady
+												 : droiddeck::frame_trace::Event::FenceWaited );
+	static uint64_t s_ulReady = 0, s_ulWaited = 0, s_ulLastLog = 0;
+	( bReadyAtImport ? s_ulReady : s_ulWaited )++;
+	uint64_t now = get_time_in_nanos();
+	if ( !s_ulLastLog )
+		s_ulLastLog = now;
+	if ( now - s_ulLastLog >= 10'000'000'000ul )
+	{
+		xwm_log.infof( "commit fences, last 10 s: %lu ready at import, %lu waited for", s_ulReady, s_ulWaited );
+		s_ulReady = s_ulWaited = 0;
+		s_ulLastLog = now;
+	}
+}
+
+void update_wayland_res(const std::shared_ptr<CommitDoneList_t> &doneCommits, steamcompmgr_win_t *w, ResListEntry_t& reslistentry)
+{
+	global_focus_t *pTraceFocus = GetCurrentFocus();
+	const bool bTraceCurrent = pTraceFocus != nullptr && pTraceFocus->focusWindow == w;
+	droiddeck::frame_trace::RecordWindow(
+		droiddeck::frame_trace::Event::CommitDequeued,
+		droiddeck::frame_trace::Event::CommitDequeuedCurrent,
+		droiddeck::frame_trace::Event::CommitDequeuedOther,
+		bTraceCurrent );
 	struct wlr_buffer *buf = reslistentry.buf;
 
 	if ( w == nullptr )
@@ -8322,7 +8917,7 @@ void update_wayland_res(CommitDoneList_t *doneCommits, steamcompmgr_win_t *w, Re
 			already_exists = true;
 	}
 
-	if ( already_exists && !reslistentry.feedback && reslistentry.presentation_feedbacks.empty() )
+	if ( already_exists && !reslistentry.pProducerFence && !reslistentry.feedback && reslistentry.presentation_feedbacks.empty() )
 	{
 		wlserver_lock();
 		wlr_buffer_unlock( buf );
@@ -8350,10 +8945,22 @@ void update_wayland_res(CommitDoneList_t *doneCommits, steamcompmgr_win_t *w, Re
 
 	if ( newCommit == nullptr )
 	{
+		droiddeck::frame_trace::RecordWindow(
+			droiddeck::frame_trace::Event::ImportFailed,
+			droiddeck::frame_trace::Event::ImportFailedCurrent,
+			droiddeck::frame_trace::Event::ImportFailedOther,
+			bTraceCurrent );
 		// Import failed to import, early exit.
 		return;
 	}
+	droiddeck::frame_trace::RecordWindow(
+		droiddeck::frame_trace::Event::ImportSucceeded,
+		droiddeck::frame_trace::Event::ImportSucceededCurrent,
+		droiddeck::frame_trace::Event::ImportSucceededOther,
+		bTraceCurrent );
 
+	newCommit->pProducerFence = std::move(reslistentry.pProducerFence);
+	const bool bProducerFence = bool(newCommit->pProducerFence);
 	int fence = -1;
 	global_focus_t *pCurrentFocus = GetCurrentFocus();
 
@@ -8390,6 +8997,15 @@ void update_wayland_res(CommitDoneList_t *doneCommits, steamcompmgr_win_t *w, Re
 		}
 		if ( pMangoFocus && pMangoFocus->externalOverlayWindow )
 			uMangoMsgType = pMangoFocus->externalOverlayWindow->uMangoappMsgType;
+	}
+
+	bool bDroidDeckHudFrame = false;
+	if ( pUpscaleFocus && !w->isSteamStreamingClient )
+		bDroidDeckHudFrame = pUpscaleFocus->ulVirtualFocusKey == 0;
+	else if ( w->isSteamStreamingClientVideo )
+	{
+		auto iter = g_VirtualConnectorFocuses.find( 0 );
+		bDroidDeckHudFrame = iter != g_VirtualConnectorFocuses.end() && iter->second.focusWindow && iter->second.focusWindow->isSteamStreamingClient;
 	}
 
 	bool bValidPreemptiveScale = reslistentry.pAcquirePoint && pUpscaleFocus && cv_upscale_preemptive;
@@ -8492,7 +9108,24 @@ void update_wayland_res(CommitDoneList_t *doneCommits, steamcompmgr_win_t *w, Re
 			pBackendFb->SetBuffer( buf );
 	}
 
-	if ( eventFd != gamescope::CAcquireTimelinePoint::k_InvalidEvent )
+	if ( bProducerFence )
+	{
+		const int status = newCommit->pProducerFence->SyncStatus();
+		if ( status != 0 && status != 1 )
+			return; // A failed producer write may not be marked ready.
+		bKnownReady = status == 1;
+		if ( !bKnownReady )
+		{
+			fence = newCommit->pProducerFence->Dup();
+			if ( fence < 0 )
+			{
+				// Still wait on original; this commit cannot forward proof.
+				fence = newCommit->pProducerFence->TakeFd();
+				newCommit->pProducerFence.reset();
+			}
+		}
+	}
+	else if ( eventFd != gamescope::CAcquireTimelinePoint::k_InvalidEvent )
 	{
 		fence = eventFd.first;
 		bKnownReady = eventFd.second;
@@ -8502,7 +9135,10 @@ void update_wayland_res(CommitDoneList_t *doneCommits, steamcompmgr_win_t *w, Re
 		struct wlr_dmabuf_attributes dmabuf = {0};
 		if ( wlr_buffer_get_dmabuf( buf, &dmabuf ) )
 		{
-			fence = dup( dmabuf.fd[0] );
+			if ( cv_commit_ready_check && commit_fence_ready_now( dmabuf.fd[0] ) )
+				bKnownReady = true;
+			else
+				fence = dup( dmabuf.fd[0] );
 		}
 		else
 		{
@@ -8510,11 +9146,21 @@ void update_wayland_res(CommitDoneList_t *doneCommits, steamcompmgr_win_t *w, Re
 		}
 	}
 
+	if ( cv_commit_ready_check )
+	{
+		if ( !bProducerFence && !bKnownReady && fence >= 0 && commit_fence_ready_now( fence ) )
+			bKnownReady = true;
+		note_commit_fence( bKnownReady );
+	}
 	gpuvis_trace_printf( "pushing wait for commit %lu win %lx", newCommit->commitID, w->type == steamcompmgr_win_type_t::XWAYLAND ? w->xwayland().id : 0 );
 	{
-		newCommit->SetFence( fence, mango_nudge, uMangoMsgType, doneCommits );
+		newCommit->SetFence( fence, mango_nudge, uMangoMsgType, doneCommits, bDroidDeckHudFrame && droiddeck_hud_frames_wanted(), bProducerFence );
 		if ( bKnownReady )
+		{
 			newCommit->Signal();
+			if ( cv_commit_ready_check )
+				( w->type == steamcompmgr_win_type_t::XWAYLAND ? s_bXwaylandCommitsDoneAtImport : s_bXdgCommitsDoneAtImport ) = true;
+		}
 		else
 			g_ImageWaiter.AddWaitable( newCommit.get() );
 	}
@@ -8532,7 +9178,7 @@ void check_new_xwayland_res(xwayland_ctx_t *ctx)
 	for ( uint32_t i = 0; i < tmp_queue.size(); i++ )
 	{
 		steamcompmgr_win_t	*w = find_win( ctx, tmp_queue[ i ].surf );
-		update_wayland_res( &ctx->doneCommits, w, tmp_queue[ i ]);
+		update_wayland_res( ctx->doneCommits, w, tmp_queue[ i ]);
 	}
 }
 
@@ -8545,7 +9191,7 @@ void check_new_xdg_res()
 		{
 			if ( xdg_win->xdg().surface.main_surface == tmp_queue[ i ].surf )
 			{
-				update_wayland_res( &g_steamcompmgr_xdg_done_commits, xdg_win.get(), tmp_queue[ i ] );
+				update_wayland_res( g_steamcompmgr_xdg_done_commits, xdg_win.get(), tmp_queue[ i ] );
 				break;
 			}
 		}
@@ -8607,7 +9253,11 @@ void xwayland_ctx_t::Dispatch()
 				steamcompmgr_win_t * w = find_win(ctx, ev.xmap.window);
 
 				if (w && w->xwayland().id == ev.xmap.window)
+				{
+
+					w->xwayland().a.override_redirect = ev.xmap.override_redirect;
 					map_win(ctx, ev.xmap.window, ev.xmap.serial);
+				}
 				break;
 			}
 			case UnmapNotify:
@@ -8888,6 +9538,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 	ctx->atoms.winNormalAtom = XInternAtom(ctx->dpy, "_NET_WM_WINDOW_TYPE_NORMAL", false);
 	ctx->atoms.sizeHintsAtom = XInternAtom(ctx->dpy, "WM_NORMAL_HINTS", false);
 	ctx->atoms.netWMStateFullscreenAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE_FULLSCREEN", false);
+	ctx->atoms.motifWMHintsAtom = XInternAtom(ctx->dpy, "_MOTIF_WM_HINTS", false);
 	ctx->atoms.netActiveWindowAtom = XInternAtom(ctx->dpy, "_NET_ACTIVE_WINDOW", false);
 	ctx->atoms.netWMStateAtom = XInternAtom(ctx->dpy, "_NET_WM_STATE", false);
 	ctx->atoms.WMTransientForAtom = XInternAtom(ctx->dpy, "WM_TRANSIENT_FOR", false);
@@ -8988,6 +9639,7 @@ void init_xwayland_ctx(uint32_t serverId, gamescope_xwayland_server_t *xwayland_
 	ctx->atoms.gamescopeHDRTonemapOperator = XInternAtom( ctx->dpy, "GAMESCOPE_HDR_TONEMAP_OPERATOR", false );
 
 	ctx->atoms.gamescopeForceWindowsFullscreen = XInternAtom( ctx->dpy, "GAMESCOPE_FORCE_WINDOWS_FULLSCREEN", false );
+	ctx->atoms.gamescopeRestoreFocusWindow = XInternAtom( ctx->dpy, "GAMESCOPE_RESTORE_FOCUS_WINDOW", false );
 
 	ctx->atoms.gamescopeColorLut3DOverride = XInternAtom( ctx->dpy, "GAMESCOPE_COLOR_3DLUT_OVERRIDE", false );
 	ctx->atoms.gamescopeColorShaperLutOverride = XInternAtom( ctx->dpy, "GAMESCOPE_COLOR_SHAPERLUT_OVERRIDE", false );
@@ -9141,7 +9793,8 @@ void update_vrr_atoms(xwayland_ctx_t *root_ctx, bool force, bool* needs_flush = 
 			*needs_flush = true;
 	}
 
-	if ( g_nOutputRefresh != g_nCurrentRefreshRate_CachedValue || force )
+	const bool bDisplayRatesChanged = g_bDisplayRatesChanged.exchange( false );
+	if ( g_nOutputRefresh != g_nCurrentRefreshRate_CachedValue || bDisplayRatesChanged || force )
 	{
 		int32_t nRefresh = gamescope::ConvertmHzToHz( g_nOutputRefresh );
 		XChangeProperty(root_ctx->dpy, root_ctx->root, root_ctx->atoms.gamescopeDisplayRefreshRateFeedback, XA_CARDINAL, 32, PropModeReplace,
@@ -9149,6 +9802,14 @@ void update_vrr_atoms(xwayland_ctx_t *root_ctx, bool force, bool* needs_flush = 
 		g_nCurrentRefreshRate_CachedValue = g_nOutputRefresh;
 		if (needs_flush)
 			*needs_flush = true;
+
+		if ( !force )
+		{
+			wlserver_lock();
+			for ( const auto &control : wlserver.gamescope_controls )
+				wlserver_send_gamescope_control( control );
+			wlserver_unlock();
+		}
 	}
 
 	// Don't update this in-sync with DRM vrr usage.
@@ -9286,6 +9947,12 @@ void steamcompmgr_check_xdg(bool vblank, uint64_t vblank_idx)
 	}
 
 	check_new_xdg_res();
+
+	if ( s_bXdgCommitsDoneAtImport )
+	{
+		s_bXdgCommitsDoneAtImport = false;
+		handle_done_commits_xdg( false, vblank_idx );
+	}
 }
 
 void update_edid_prop()
@@ -9702,6 +10369,100 @@ static void publish_mangoapp_connector_snapshots()
 	}
 }
 
+static constexpr uint32_t k_uDroidDeckHudFramesMagic = 0x46484444;
+static constexpr uint32_t k_uDroidDeckHudFramesVersion = 1;
+static constexpr uint32_t k_uDroidDeckHudFramesCapacity = 1024;
+static constexpr size_t k_zDroidDeckHudFramesHeader = 128;
+static constexpr size_t k_zDroidDeckHudFramesSize = k_zDroidDeckHudFramesHeader + k_uDroidDeckHudFramesCapacity * 16;
+static std::mutex s_DroidDeckHudFramesMutex;
+
+static uint8_t *droiddeck_hud_frames_map()
+{
+	static uint8_t *s_pMap = nullptr;
+	static bool s_bTried = false;
+	if ( s_bTried )
+		return s_pMap;
+	s_bTried = true;
+
+	const char *pszPath = getenv( "DROIDDECK_HUD_FRAMES" );
+	if ( !pszPath || !*pszPath )
+		return nullptr;
+	int fd = open( pszPath, O_RDWR | O_CREAT | O_CLOEXEC, 0644 );
+	if ( fd < 0 )
+	{
+		xwm_log.errorf_errno( "DroidDeck HUD frames: open %s", pszPath );
+		return nullptr;
+	}
+	void *pMap = MAP_FAILED;
+	if ( ftruncate( fd, k_zDroidDeckHudFramesSize ) == 0 )
+		pMap = mmap( nullptr, k_zDroidDeckHudFramesSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+	close( fd );
+	if ( pMap == MAP_FAILED )
+	{
+		xwm_log.errorf_errno( "DroidDeck HUD frames: map %s", pszPath );
+		return nullptr;
+	}
+	uint8_t *pBytes = static_cast<uint8_t *>( pMap );
+	__atomic_store_n( reinterpret_cast<uint32_t *>( pBytes ), 0u, __ATOMIC_RELEASE );
+	memset( pBytes + 4, 0, k_zDroidDeckHudFramesSize - 4 );
+	memcpy( pBytes + 4, &k_uDroidDeckHudFramesVersion, 4 );
+	memcpy( pBytes + 8, &k_uDroidDeckHudFramesCapacity, 4 );
+	__atomic_store_n( reinterpret_cast<uint32_t *>( pBytes ), k_uDroidDeckHudFramesMagic, __ATOMIC_RELEASE );
+	xwm_log.infof( "DroidDeck HUD frames: %s", pszPath );
+	s_pMap = pBytes;
+	return s_pMap;
+}
+
+static bool droiddeck_hud_frames_wanted()
+{
+	std::unique_lock lock( s_DroidDeckHudFramesMutex );
+	return droiddeck_hud_frames_map() != nullptr;
+}
+
+void droiddeck_hud_app_frame( uint64_t ulNow )
+{
+	std::unique_lock lock( s_DroidDeckHudFramesMutex );
+	uint8_t *pMap = droiddeck_hud_frames_map();
+	if ( !pMap )
+		return;
+	static uint64_t s_ulLastFrame = 0;
+	uint64_t ulLast = s_ulLastFrame;
+	s_ulLastFrame = ulNow;
+	if ( !ulLast || ulNow <= ulLast )
+		return;
+	uint64_t *pCount = reinterpret_cast<uint64_t *>( pMap + 16 );
+	uint64_t ulCount = __atomic_load_n( pCount, __ATOMIC_RELAXED );
+	uint64_t ulFrame[2] = { ulNow - ulLast, ulNow };
+	memcpy( pMap + k_zDroidDeckHudFramesHeader + ( ulCount % k_uDroidDeckHudFramesCapacity ) * 16, ulFrame, sizeof( ulFrame ) );
+	__atomic_store_n( pCount, ulCount + 1, __ATOMIC_RELEASE );
+}
+
+static void publish_droiddeck_hud_info()
+{
+	std::unique_lock lock( s_DroidDeckHudFramesMutex );
+	uint8_t *pMap = droiddeck_hud_frames_map();
+	if ( !pMap )
+		return;
+	auto focusIter = g_VirtualConnectorFocuses.find( 0 );
+	global_focus_t *pFocus = focusIter != g_VirtualConnectorFocuses.end() ? &focusIter->second : GetCurrentFocus();
+	if ( !pFocus )
+		return;
+
+	uint32_t *pSeq = reinterpret_cast<uint32_t *>( pMap + 24 );
+	uint32_t uSeq = __atomic_load_n( pSeq, __ATOMIC_RELAXED );
+	__atomic_store_n( pSeq, uSeq + 1, __ATOMIC_RELAXED );
+	__atomic_thread_fence( __ATOMIC_RELEASE );
+	uint32_t uPid = uint32_t( pFocus->nFocusWindowPid );
+	uint32_t uOutput[4] = { g_nOutputWidth, g_nOutputHeight, uint32_t( g_nOutputRefresh ), window_is_steam( pFocus->inputFocusWindow ) ? 1u : 0u };
+	char szEngine[40] = {};
+	if ( pFocus->pFocusWindowEngine )
+		pFocus->pFocusWindowEngine->copy( szEngine, sizeof( szEngine ) - 1 );
+	memcpy( pMap + 12, &uPid, 4 );
+	memcpy( pMap + 28, uOutput, sizeof( uOutput ) );
+	memcpy( pMap + 44, szEngine, sizeof( szEngine ) );
+	__atomic_store_n( pSeq, uSeq + 2, __ATOMIC_RELEASE );
+}
+
 // mangohudctl posts one control message for every instance to act on.
 static void relay_mangoapp_control()
 {
@@ -9969,6 +10730,7 @@ steamcompmgr_main(int argc, char **argv)
 
 	for (;;)
 	{
+		droiddeck::frame_trace::Tick();
 		{
 			gamescope_xwayland_server_t *server = NULL;
 			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
@@ -10356,9 +11118,7 @@ steamcompmgr_main(int argc, char **argv)
 				}
 				else
 				{
-					int nVblankDivisor = nRealRefreshHz / nTargetFPS;
-
-					g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle * nVblankDivisor;
+					g_SteamCompMgrLimitedAppRefreshCycle = g_SteamCompMgrAppRefreshCycle * nRealRefreshHz / nTargetFPS;
 				}
 			}
 		}
@@ -10398,6 +11158,13 @@ steamcompmgr_main(int argc, char **argv)
 			gamescope_xwayland_server_t *server = NULL;
 			for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
 				check_new_xwayland_res(server->ctx.get());
+
+			if ( s_bXwaylandCommitsDoneAtImport )
+			{
+				s_bXwaylandCommitsDoneAtImport = false;
+				for (size_t i = 0; (server = wlserver_get_xwayland_server(i)); i++)
+					handle_done_commits_xwayland(server->ctx.get(), false, vblank_idx);
+			}
 		}
 
 
@@ -10473,6 +11240,14 @@ steamcompmgr_main(int argc, char **argv)
 			hasRepaint = true;
 
 		bool bPainted = false;
+		bool bPaintedOutput = false;
+
+		static int nHeldExternalOverlayCycles = 0;
+
+		if ( !hasRepaintExternalOverlay )
+			nHeldExternalOverlayCycles = 0;
+		else if ( vblank && ++nHeldExternalOverlayCycles >= cv_external_overlay_hold_cycles )
+			hasRepaintNonBasePlane = true;
 
 		static int nIgnoredOverlayRepaints = 0;
 
@@ -10507,7 +11282,8 @@ steamcompmgr_main(int argc, char **argv)
 					( pPaintFocus->cursor && pPaintFocus->cursor->imageEmpty() ) &&
 					( !window_is_steam( pPaintFocus->inputFocusWindow ) );
 
-				const bool bHasPointerConstraint = pPaintFocus->cursor && pPaintFocus->cursor->IsConstrained();
+				const bool bHasPointerConstraint = pPaintFocus->cursor &&
+					( pPaintFocus->cursor->IsConstrained() || wlserver.HasMouseConstraint() );
 
 				uint32_t uAppId = pPaintFocus->inputFocusWindow
 					? pPaintFocus->inputFocusWindow->appID
@@ -10515,7 +11291,36 @@ steamcompmgr_main(int argc, char **argv)
 
 				const bool bExcludedAppId = uAppId && gamescope::Algorithm::Contains( s_uRelativeMouseFilteredAppids, uAppId );
 
-				const bool bRelativeMouseMode = bImageEmpty && bHasPointerConstraint && !bExcludedAppId;
+				const int nRelativeMouse = cv_relative_mouse.Get();
+				const bool bForcedRelativeMouse = nRelativeMouse == 1 && !window_is_steam( pPaintFocus->inputFocusWindow );
+
+				if ( vblank )
+				{
+					update_client_pointer_follow( pPaintFocus,
+						nRelativeMouse != 2 && !bExcludedAppId && !bHasPointerConstraint && !window_is_steam( pPaintFocus->inputFocusWindow ) );
+				}
+
+				if ( vblank )
+					update_pointer_hold( pPaintFocus, bHasPointerConstraint && bImageEmpty && nRelativeMouse != 2 && !bExcludedAppId,
+						pPaintFocus->cursor && pPaintFocus->cursor->IsConstrained() );
+
+				const bool bGameHoldsPointer = bHasPointerConstraint && s_bPointerHeld;
+
+				const bool bRelativeMouseMode = nRelativeMouse == 2
+					? false
+					: ( bForcedRelativeMouse || s_bFollowClientPointer || ( bImageEmpty && bGameHoldsPointer && !bExcludedAppId ) );
+
+				static bool s_bRelativeMouseMode = false;
+				if ( s_bRelativeMouseMode && !bRelativeMouseMode && pPaintFocus->cursor &&
+				     g_nOutputWidth && g_nOutputHeight && focusedWindowScaleX > 0.0f && focusedWindowScaleY > 0.0f )
+				{
+					int nRootX, nRootY;
+					pPaintFocus->cursor->QueryRootPosition( &nRootX, &nRootY );
+					pPaintFocus->GetNestedHints()->SetCursorPositionHint(
+						( nRootX / focusedWindowScaleX - focusedWindowOffsetX ) / g_nOutputWidth,
+						( nRootY / focusedWindowScaleY - focusedWindowOffsetY ) / g_nOutputHeight );
+				}
+				s_bRelativeMouseMode = bRelativeMouseMode;
 
 				pPaintFocus->GetNestedHints()->SetRelativeMouseMode( bRelativeMouseMode );
 			}
@@ -10633,6 +11438,7 @@ steamcompmgr_main(int argc, char **argv)
 				paint_all( pPaintFocus, eFlipType == FlipType::Async );
 
 				bPainted = true;
+				bPaintedOutput = true;
 			}
 		}
 
@@ -10651,6 +11457,8 @@ steamcompmgr_main(int argc, char **argv)
 
 			hasRepaint = false;
 			hasRepaintNonBasePlane = false;
+			if ( bPaintedOutput )
+				hasRepaintExternalOverlay = false;
 			nIgnoredOverlayRepaints = 0;
 
 			{
@@ -10661,6 +11469,7 @@ steamcompmgr_main(int argc, char **argv)
 
 		publish_mangoapp_snapshot();
 		publish_mangoapp_connector_snapshots();
+		publish_droiddeck_hud_info();
 		relay_mangoapp_control();
 
 		if ( bIsVBlankFromTimer )

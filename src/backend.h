@@ -271,7 +271,9 @@ namespace gamescope
 
         virtual void SetCursorImage( std::shared_ptr<CursorInfo> info ) = 0;
         virtual void SetRelativeMouseMode( bool bRelative ) = 0;
+        virtual void SetCursorPositionHint( double flX, double flY ) {}
         virtual void SetVisible( bool bVisible ) = 0;
+        virtual void SetWindowMode( bool bFullscreen, int nWidth, int nHeight ) {}
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) = 0;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) = 0;
         virtual void SetSelection( std::shared_ptr<std::string> szContents, GamescopeSelection eSelection ) = 0;
@@ -286,6 +288,8 @@ namespace gamescope
         virtual void SetReleasePoint( std::shared_ptr<CReleaseTimelinePoint> pReleasePoint ) = 0;
 
         virtual IBackendFb *EnsureImported() = 0;
+
+        virtual bool HeldByHost() const { return false; }
     };
 
     class IBackendPlane
@@ -308,8 +312,11 @@ namespace gamescope
 
         virtual IBackendFb *EnsureImported() override { return this; };
 
+        bool ShowsClientBuffer() const { return m_bShowsClientBuffer; }
+
     private:
         wlr_buffer *m_pClientBuffer = nullptr;
+        std::atomic<bool> m_bShowsClientBuffer = { false };
         std::shared_ptr<CReleaseTimelinePoint> m_pReleasePoint;
     };
 
@@ -370,6 +377,7 @@ namespace gamescope
         virtual bool IsSessionBased() const = 0;
 
         virtual bool SupportsExplicitSync() const = 0;
+        virtual bool SupportsDroidDeckProducerAcquire() const { return false; }
 
         // Dumb helper we should remove to support multi display someday.
         gamescope::GamescopeScreenType GetScreenType()

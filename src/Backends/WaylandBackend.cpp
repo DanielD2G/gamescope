@@ -10,6 +10,13 @@
 #include "refresh_rate.h"
 #include "waitable.h"
 #include "Utils/TempFiles.h"
+#include "Utils/CursorRouting.h"
+#include "Utils/WaylandScaling.h"
+#include "droiddeck_frame_trace.hpp"
+#include "output_image_pick.hpp"
+
+#include <fcntl.h>
+#include <mutex>
 
 #include <cstring>
 #include <unordered_map>
@@ -35,6 +42,8 @@
 #include <primary-selection-unstable-v1-client-protocol.h>
 #include <fractional-scale-v1-client-protocol.h>
 #include <xdg-toplevel-icon-v1-client-protocol.h>
+#include <droiddeck-refresh-v1-client-protocol.h>
+#include <droiddeck-frame-acquire-v1-client-protocol.h>
 #include "wlr_end.hpp"
 
 #include "drm_include.h"
@@ -114,6 +123,7 @@ static bool IsGamescopeToplevel( wl_surface *pSurface ) {
 #define LIBDECOR_USERDATA_TO_THIS(type, name) []<typename... Args> ( Args... args ) { type *pThing = (type *)std::get<sizeof...(Args)-1>(std::forward_as_tuple(args...)); CallWithAllButLast([&]<typename... Args2>(Args2... args2){ pThing->name(std::forward<Args2>(args2)...); }, std::forward<Args>(args)...); }
 
 extern gamescope::ConVar<bool> cv_hdr_enabled;
+extern gamescope::ConVar<int> cv_cursor_composite;
 
 namespace gamescope
 {
@@ -122,6 +132,7 @@ namespace gamescope
     gamescope::ConVar<bool> cv_wayland_mouse_warp_without_keyboard_focus( "wayland_mouse_warp_without_keyboard_focus", true, "Should we only forward mouse warps to the app when we have keyboard focus?" );
     gamescope::ConVar<bool> cv_wayland_mouse_relmotion_without_keyboard_focus( "wayland_mouse_relmotion_without_keyboard_focus", false, "Should we only forward mouse relative motion to the app when we have keyboard focus?" );
     gamescope::ConVar<bool> cv_wayland_use_modifiers( "wayland_use_modifiers", true, "Use DMA-BUF modifiers?" );
+    gamescope::ConVar<int> cv_wayland_overlay_planes( "wayland_overlay_planes", -1, "How many planes above the base one the host shows without composing them itself; more are composited here into one. -1 for no limit." );
 
     gamescope::ConVar<float> cv_wayland_hdr10_saturation_scale( "wayland_hdr10_saturation_scale", 1.0, "Saturation scale for HDR10 content by gamut expansion. 1.0 - 1.2 is a good range to play with." );
 
@@ -133,6 +144,7 @@ namespace gamescope
     struct WaylandPlaneState
     {
         wl_buffer *pBuffer;
+        std::shared_ptr<droiddeck::ProducerFence> pProducerFence;
         int32_t nDestX;
         int32_t nDestY;
         double flSrcX;
@@ -461,6 +473,7 @@ namespace gamescope
 
         virtual void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info ) override;
         virtual void SetRelativeMouseMode( bool bRelative ) override;
+        virtual void SetCursorPositionHint( double flX, double flY ) override;
         virtual void SetVisible( bool bVisible ) override;
         virtual void SetTitle( std::shared_ptr<std::string> szTitle ) override;
         virtual void SetIcon( std::shared_ptr<std::vector<uint32_t>> uIconPixels ) override;
@@ -488,14 +501,17 @@ namespace gamescope
     class CWaylandFb final : public CBaseBackendFb
     {
     public:
-        CWaylandFb( CWaylandBackend *pBackend, wl_buffer *pHostBuffer );
+        CWaylandFb( CWaylandBackend *pBackend, wl_buffer *pHostBuffer, int nDmabufFd = -1 );
         ~CWaylandFb();
 
         void OnCompositorAcquire();
         void OnCompositorRelease();
+        void OnScanoutDone( uint64_t ulAcquireSerial );
 
         wl_buffer *GetHostBuffer() const { return m_pHostBuffer; }
         wlr_buffer *GetClientBuffer() const { return m_pClientBuffer; }
+
+        bool HeldByHost() const override { return m_bCompositorAcquired; }
 
         void Wayland_Buffer_Release( wl_buffer *pBuffer );
         static const wl_buffer_listener s_BufferListener;
@@ -504,7 +520,48 @@ namespace gamescope
         CWaylandBackend *m_pBackend = nullptr;
         wl_buffer *m_pHostBuffer = nullptr;
         wlr_buffer *m_pClientBuffer = nullptr;
+        int m_nDmabufFd = -1;
+        std::mutex m_AcquireMutex;
+        uint64_t m_ulAcquireSerial = 0;
         bool m_bCompositorAcquired = false;
+    };
+
+    class CWaylandScanoutRelease final : public IWaitable
+    {
+    public:
+        CWaylandScanoutRelease( CWaylandFb *pFb, int nFd, uint64_t ulAcquireSerial )
+            : m_pFb{ pFb }
+            , m_nFd{ nFd }
+            , m_ulAcquireSerial{ ulAcquireSerial }
+        {
+            // A later acquire and release can drop the compositor's reference before this wait ends.
+            m_pFb->IncRef();
+        }
+
+        ~CWaylandScanoutRelease() { m_pFb->DecRef(); }
+
+        int GetFD() override { return m_nFd; }
+        void OnPollOut() override { Finish(); }
+        void OnPollHangUp() override { Finish(); }
+
+        static CAsyncWaiter<> &Waiter()
+        {
+            static CAsyncWaiter<> s_Waiter{ "gamescope-scanout" };
+            return s_Waiter;
+        }
+
+    private:
+        void Finish()
+        {
+            Waiter().RemoveWaitable( this );
+            m_pFb->OnScanoutDone( m_ulAcquireSerial );
+            close( m_nFd );
+            delete this;
+        }
+
+        CWaylandFb *m_pFb;
+        int m_nFd;
+        uint64_t m_ulAcquireSerial;
     };
     const wl_buffer_listener CWaylandFb::s_BufferListener =
     {
@@ -601,6 +658,17 @@ namespace gamescope
         void Wayland_Keyboard_RepeatInfo( wl_keyboard *pKeyboard, int32_t nRate, int32_t nDelay );
         static const wl_keyboard_listener s_KeyboardListener;
 
+
+
+        void Wayland_Touch_Down( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, wl_surface *pSurface, int32_t nId, wl_fixed_t fX, wl_fixed_t fY );
+        void Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId );
+        void Wayland_Touch_Motion( wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY );
+        void Wayland_Touch_Frame( wl_touch *pTouch );
+        void Wayland_Touch_Cancel( wl_touch *pTouch );
+        static const wl_touch_listener s_TouchListener;
+        bool TouchToOutput( wl_surface *pSurface, wl_fixed_t fX, wl_fixed_t fY, double *pflX, double *pflY );
+        std::unordered_map<int32_t, wl_surface *> m_TouchSurfaces;
+
 	    void Wayland_RelativePointer_RelativeMotion( zwp_relative_pointer_v1 *pRelativePointer, uint32_t uTimeHi, uint32_t uTimeLo, wl_fixed_t fDx, wl_fixed_t fDy, wl_fixed_t fDxUnaccel, wl_fixed_t fDyUnaccel );
         static const zwp_relative_pointer_v1_listener s_RelativePointerListener;
     };
@@ -635,6 +703,16 @@ namespace gamescope
         .key           = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_Key ),
         .modifiers     = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_Modifiers ),
         .repeat_info   = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Keyboard_RepeatInfo ),
+    };
+    const wl_touch_listener CWaylandInputThread::s_TouchListener =
+    {
+        .down          = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Down ),
+        .up            = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Up ),
+        .motion        = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Motion ),
+        .frame         = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Frame ),
+        .cancel        = WAYLAND_USERDATA_TO_THIS( CWaylandInputThread, Wayland_Touch_Cancel ),
+        .shape         = WAYLAND_NULL(),
+        .orientation   = WAYLAND_NULL(),
     };
     const zwp_relative_pointer_v1_listener CWaylandInputThread::s_RelativePointerListener =
     {
@@ -676,6 +754,12 @@ namespace gamescope
         virtual bool UsesVulkanSwapchain() const override;
 
         virtual bool IsSessionBased() const override;
+        virtual bool HackTemporarySetDynamicRefresh( int nRefresh ) override;
+
+        std::span<const uint32_t> GetHostRefreshRates() const;
+        droiddeck_frame_acquire_v1 *GetHostAcquire() const { return m_pHostAcquire; }
+        bool SupportsDroidDeckProducerAcquire() const override { return m_pHostAcquire != nullptr; }
+        void SyncHostRefreshTarget();
         virtual bool SupportsExplicitSync() const override;
 
         virtual bool IsPaused() const override;
@@ -695,6 +779,7 @@ namespace gamescope
 
         void SetCursorImage( std::shared_ptr<INestedHints::CursorInfo> info );
         void SetRelativeMouseMode( wl_surface *pSurface, bool bRelative );
+        void SetCursorPositionHint( wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY );
         void UpdateCursor();
 
         friend CWaylandConnector;
@@ -733,6 +818,13 @@ namespace gamescope
         wl_region *GetFullRegion() const { return m_pFullRegion; }
         CWaylandFb *GetBlackFb() const { return m_BlackFb.get(); }
 
+        bool HostReleasesBeforeScanout() const { return m_bHostReleasesBeforeScanout; }
+        void OnHostReleasedBeforeScanout()
+        {
+            if ( !m_bHostReleasesBeforeScanout.exchange( true ) )
+                xdg_log.infof( "Host releases buffers before scanout ends: compositing every frame into our own images" );
+        }
+
         void OnConnectorDestroyed( CWaylandConnector *pConnector )
         {
             m_pFocusConnector.compare_exchange_strong( pConnector, nullptr );
@@ -748,6 +840,10 @@ namespace gamescope
         void Wayland_Output_Geometry( wl_output *pOutput, int32_t nX, int32_t nY, int32_t nPhysicalWidth, int32_t nPhysicalHeight, int32_t nSubpixel, const char *pMake, const char *pModel, int32_t nTransform );
         void Wayland_Output_Mode( wl_output *pOutput, uint32_t uFlags, int32_t nWidth, int32_t nHeight, int32_t nRefresh );
         void Wayland_Output_Done( wl_output *pOutput );
+
+        void Wayland_Refresh_Rate( droiddeck_refresh_v1 *pRefresh, uint32_t uRefresh );
+        void Wayland_Refresh_Done( droiddeck_refresh_v1 *pRefresh );
+        static const droiddeck_refresh_v1_listener s_RefreshListener;
         void Wayland_Output_Scale( wl_output *pOutput, int32_t nFactor );
         void Wayland_Output_Name( wl_output *pOutput, const char *pName );
         void Wayland_Output_Description( wl_output *pOutput, const char *pDescription );
@@ -796,9 +892,17 @@ namespace gamescope
 		wl_region *m_pEmptyRegion = nullptr;
         wl_region *m_pFullRegion = nullptr;
         Rc<CWaylandFb> m_BlackFb;
+        std::atomic<bool> m_bHostReleasesBeforeScanout = { false };
         OwningRc<CWaylandFb> m_pOwnedBlackFb;
         OwningRc<CVulkanTexture> m_pBlackTexture;
         wp_presentation *m_pPresentation = nullptr;
+        droiddeck_refresh_v1 *m_pHostRefresh = nullptr;
+        droiddeck_frame_acquire_v1 *m_pHostAcquire = nullptr;
+        std::array<uint32_t, 16> m_HostRefreshRates{};
+        std::atomic<uint32_t> m_uHostRefreshRateCount = { 0 };
+        std::vector<uint32_t> m_PendingHostRefreshRates;
+        int m_nSentHostRefresh = 0;
+        int m_nSentHostFrameRate = 0;
         frog_color_management_factory_v1 *m_pFrogColorMgmtFactory = nullptr;
         wp_color_manager_v1 *m_pWPColorManager = nullptr;
         wp_image_description_v1 *m_pWPImageDescriptions[ GamescopeAppTextureColorspace_Count ]{};
@@ -859,6 +963,11 @@ namespace gamescope
     {
         .global        = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Registry_Global ),
         .global_remove = WAYLAND_NULL(),
+    };
+    const droiddeck_refresh_v1_listener CWaylandBackend::s_RefreshListener =
+    {
+        .rate = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Refresh_Rate ),
+        .done = WAYLAND_USERDATA_TO_THIS( CWaylandBackend, Wayland_Refresh_Done ),
     };
     const wl_output_listener CWaylandBackend::s_OutputListener =
     {
@@ -929,10 +1038,11 @@ namespace gamescope
     // CWaylandFb
     //////////////////
 
-    CWaylandFb::CWaylandFb( CWaylandBackend *pBackend, wl_buffer *pHostBuffer )
+    CWaylandFb::CWaylandFb( CWaylandBackend *pBackend, wl_buffer *pHostBuffer, int nDmabufFd )
         : CBaseBackendFb()
         , m_pBackend     { pBackend }
         , m_pHostBuffer  { pHostBuffer }
+        , m_nDmabufFd    { nDmabufFd }
     {
         wl_buffer_add_listener( pHostBuffer, &s_BufferListener, this );
     }
@@ -942,33 +1052,49 @@ namespace gamescope
         // I own the pHostBuffer.
         wl_buffer_destroy( m_pHostBuffer );
         m_pHostBuffer = nullptr;
+        if ( m_nDmabufFd >= 0 )
+            close( m_nDmabufFd );
     }
 
     void CWaylandFb::OnCompositorAcquire()
     {
-        // If the compositor has acquired us, track that
-        // and increment the ref count.
-        if ( !m_bCompositorAcquired )
+        bool bTakeRef = false;
         {
+            std::scoped_lock lock( m_AcquireMutex );
+            m_ulAcquireSerial++;
+            bTakeRef = !m_bCompositorAcquired;
             m_bCompositorAcquired = true;
-            IncRef();
         }
+
+        if ( bTakeRef )
+            IncRef();
     }
 
     void CWaylandFb::OnCompositorRelease()
     {
-        // Compositor has released us, decrement rc.
-        //assert( m_bCompositorAcquired );
+        uint64_t ulSerial;
+        {
+            std::scoped_lock lock( m_AcquireMutex );
+            ulSerial = m_ulAcquireSerial;
+        }
+        OnScanoutDone( ulSerial );
+    }
 
-        if ( m_bCompositorAcquired )
+    void CWaylandFb::OnScanoutDone( uint64_t ulAcquireSerial )
+    {
+        bool bDropRef = false;
         {
+            std::scoped_lock lock( m_AcquireMutex );
+            if ( ulAcquireSerial != m_ulAcquireSerial )
+                return;
+            bDropRef = m_bCompositorAcquired;
             m_bCompositorAcquired = false;
+        }
+
+        if ( bDropRef )
             DecRef();
-        }
         else
-        {
             xdg_log.errorf( "Compositor released us but we were not acquired. Oh no." );
-        }
     }
 
     void CWaylandFb::Wayland_Buffer_Release( wl_buffer *pBuffer )
@@ -976,7 +1102,28 @@ namespace gamescope
         assert( m_pHostBuffer );
         assert( m_pHostBuffer == pBuffer );
 
+        droiddeck::frame_trace::Record( droiddeck::frame_trace::Event::OutputRelease );
+
         xdg_log.debugf( "buffer_release: %p", pBuffer );
+
+        if ( ShowsClientBuffer() && gamescope::DmabufScanoutPending( m_nDmabufFd ) )
+        {
+            m_pBackend->OnHostReleasedBeforeScanout();
+            int nFd = fcntl( m_nDmabufFd, F_DUPFD_CLOEXEC, 0 );
+            if ( nFd >= 0 )
+            {
+                uint64_t ulSerial;
+                {
+                    std::scoped_lock lock( m_AcquireMutex );
+                    ulSerial = m_ulAcquireSerial;
+                }
+                auto *pWait = new CWaylandScanoutRelease( this, nFd, ulSerial );
+                if ( CWaylandScanoutRelease::Waiter().AddWaitable( pWait, EPOLLOUT | EPOLLHUP | EPOLLONESHOT ) )
+                    return;
+                delete pWait;
+                close( nFd );
+            }
+        }
 
         OnCompositorRelease();
     }
@@ -1053,7 +1200,9 @@ namespace gamescope
 
     int CWaylandConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
     {
+        droiddeck::frame_trace::Record( droiddeck::frame_trace::Event::OutputPresent );
         UpdateFullscreenState();
+        m_pBackend->SyncHostRefreshTarget();
 
         bool bNeedsFullComposite = false;
 
@@ -1072,6 +1221,10 @@ namespace gamescope
                                                eLayer0Filter == GamescopeUpscaleFilter::PIXEL ) && !bLayer0ScreenSize;
 
             bNeedsFullComposite |= cv_composite_force;
+            // A forwarded buffer would stay out of its client's hands until scanout ends, which caps a
+            // three-image client at two thirds of the refresh rate. Our own output images are reused at latch.
+            bNeedsFullComposite |= m_pBackend->HostReleasesBeforeScanout();
+            bNeedsFullComposite |= cv_wayland_overlay_planes >= 0 && pFrameInfo->layers.count() > 1 + cv_wayland_overlay_planes;
             bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
             bNeedsFullComposite |= pFrameInfo->useNISLayer0;
             bNeedsFullComposite |= pFrameInfo->useSGSRLayer0;
@@ -1210,7 +1363,7 @@ namespace gamescope
     }
     std::span<const uint32_t> CWaylandConnector::GetValidDynamicRefreshRates() const
     {
-        return std::span<const uint32_t>{};
+        return m_pBackend->GetHostRefreshRates();
     }
 
     void CWaylandConnector::GetNativeColorimetry(
@@ -1245,6 +1398,16 @@ namespace gamescope
     {
         // TODO: Do more tracking across multiple connectors, and activity here if we ever want to use this.
         m_pBackend->SetRelativeMouseMode( m_Planes[0].GetSurface(), bRelative );
+    }
+    void CWaylandConnector::SetCursorPositionHint( double flX, double flY )
+    {
+        auto oState = m_Planes[0].GetCurrentState();
+        if ( !oState || !oState->uFractionalScale )
+            return;
+
+        const double flSurfaceX = ( flX * g_nOutputWidth - oState->nDestX ) * 120.0 / oState->uFractionalScale;
+        const double flSurfaceY = ( flY * g_nOutputHeight - oState->nDestY ) * 120.0 / oState->uFractionalScale;
+        m_pBackend->SetCursorPositionHint( wl_fixed_from_double( flSurfaceX ), wl_fixed_from_double( flSurfaceY ) );
     }
     void CWaylandConnector::SetVisible( bool bVisible )
     {
@@ -1455,10 +1618,13 @@ namespace gamescope
         {
             std::unique_lock lock( m_PlaneStateLock );
             m_oCurrentPlaneState = oState;
+            if (m_oCurrentPlaneState)
+                m_oCurrentPlaneState->pProducerFence.reset();
         }
 
         if ( oState )
         {
+            droiddeck::frame_trace::Record( droiddeck::frame_trace::Event::OutputAttach );
             assert( oState->pBuffer );
 
             if ( m_pFrame )
@@ -1595,18 +1761,25 @@ namespace gamescope
             {
                 wl_subsurface_set_position(
                     m_pSubsurface,
-                    WaylandScaleToLogical( oState->nDestX, uScale ),
-                    WaylandScaleToLogical( oState->nDestY, uScale ) );
+                    gamescope::WaylandPositionToLogical( oState->nDestX, uScale ),
+                    gamescope::WaylandPositionToLogical( oState->nDestY, uScale ) );
             }
             // The x/y here does nothing? Why? What is it for...
             // Use the subsurface set_position thing instead.
             wl_surface_attach( m_pSurface, oState->pBuffer, 0, 0 );
+            if ( auto *manager = m_pBackend->GetHostAcquire(); manager && oState->pProducerFence )
+            {
+                const int fd = oState->pProducerFence->SignaledFd();
+                if (fd >= 0)
+                    droiddeck_frame_acquire_v1_set_acquire_fence(manager, m_pSurface, oState->pBuffer, fd);
+            }
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
             wl_surface_set_opaque_region( m_pSurface, oState->bOpaque ? m_pBackend->GetFullRegion() : nullptr );
             wl_surface_set_buffer_scale( m_pSurface, 1 );
         }
         else
         {
+            droiddeck::frame_trace::Record( droiddeck::frame_trace::Event::OutputDetach );
             wl_surface_attach( m_pSurface, nullptr, 0, 0 );
             wl_surface_damage( m_pSurface, 0, 0, INT32_MAX, INT32_MAX );
         }
@@ -1624,6 +1797,7 @@ namespace gamescope
 
     void CWaylandPlane::Commit()
     {
+        droiddeck::frame_trace::Record( droiddeck::frame_trace::Event::OutputCommit );
         if ( m_bNeedsDecorCommit )
         {
             CommitLibDecor( nullptr );
@@ -1654,6 +1828,7 @@ namespace gamescope
                 ClipPlane( WaylandPlaneState
                 {
                     .pBuffer     = pBuffer,
+                    .pProducerFence = pLayer->pProducerFence,
                     .nDestX      = int32_t( -pLayer->offset.x ),
                     .nDestY      = int32_t( -pLayer->offset.y ),
                     .flSrcX      = 0.0,
@@ -1672,6 +1847,46 @@ namespace gamescope
         {
             Present( std::nullopt );
         }
+    }
+
+    static bool NestedRefreshFollowsHost()
+    {
+        static const bool s_bFollow = []
+        {
+            const char *pszFollow = getenv( "GAMESCOPE_NESTED_REFRESH_FOLLOWS_HOST" );
+            return pszFollow && atoi( pszFollow ) != 0;
+        }();
+        return s_bFollow;
+    }
+
+    static bool HostRefreshChanged( int32_t nRefreshmHz, uint64_t ulPresentedNs )
+    {
+        static int32_t s_nPendingmHz = 0;
+        static uint64_t s_ulPendingSinceNs = 0;
+        if ( !nRefreshmHz || nRefreshmHz == g_nOutputRefresh )
+        {
+            s_nPendingmHz = 0;
+            return false;
+        }
+        if ( !NestedRefreshFollowsHost() )
+            return true;
+        if ( nRefreshmHz != s_nPendingmHz )
+        {
+            s_nPendingmHz = nRefreshmHz;
+            s_ulPendingSinceNs = ulPresentedNs;
+        }
+        if ( ulPresentedNs - s_ulPendingSinceNs >= 300'000'000ul )
+            return true;
+        force_repaint();
+        return false;
+    }
+
+    static void FollowHostRefresh( int32_t nRefreshmHz )
+    {
+        if ( !NestedRefreshFollowsHost() || !g_nNestedRefresh || g_nNestedRefresh == nRefreshmHz )
+            return;
+        xdg_log.infof( "Nested refresh follows the host: %.3fhz", ConvertmHzToHz( (float) nRefreshmHz ) );
+        g_nNestedRefresh = nRefreshmHz;
     }
 
     void CWaylandPlane::UpdateVRRRefreshRate()
@@ -1700,6 +1915,7 @@ namespace gamescope
             // TODO(strategy): We should pick the largest refresh rate.
             xdg_log.infof( "Changed refresh to: %.3fhz", ConvertmHzToHz( (float) nLargestRefreshRateMhz ) );
             g_nOutputRefresh = nLargestRefreshRateMhz;
+            FollowHostRefresh( nLargestRefreshRateMhz );
         }
     }
 
@@ -1770,10 +1986,11 @@ namespace gamescope
         if ( uRefreshCycle )
         {
             int32_t nRefresh = RefreshCycleTomHz( uRefreshCycle );
-            if ( nRefresh && nRefresh != g_nOutputRefresh )
+            if ( HostRefreshChanged( nRefresh, ulTime ) )
             {
                 xdg_log.infof( "Changed refresh to: %.3fhz", ConvertmHzToHz( (float) nRefresh ) );
                 g_nOutputRefresh = nRefresh;
+                FollowHostRefresh( nRefresh );
             }
 
             m_pConnector->SetHostCompositorIsCurrentlyVRR( false );
@@ -1862,7 +2079,7 @@ namespace gamescope
     {
         auto *pHDRInfo = &m_pConnector->m_HDRInfo;
         if (m_pBackend->SupportsColorManagement()) {
-            pHDRInfo->bExposeHDRSupport   = ( cv_hdr_enabled && m_pConnector->m_uMaxTargetLuminance > m_pConnector->m_uReferenceLuminance );
+            pHDRInfo->bExposeHDRSupport   = ( m_pConnector->m_uMaxTargetLuminance > m_pConnector->m_uReferenceLuminance );
             pHDRInfo->eOutputEncodingEOTF = pHDRInfo->bExposeHDRSupport ? EOTF_PQ : EOTF_Gamma22;
         }
 
@@ -2172,7 +2389,7 @@ namespace gamescope
 
         assert( u8BitFormat != DRM_FORMAT_INVALID );
 
-        *pPrimaryPlaneFormat = u10BitFormat != DRM_FORMAT_INVALID ? u10BitFormat : u8BitFormat;
+        *pPrimaryPlaneFormat = ( cv_hdr_enabled && u10BitFormat != DRM_FORMAT_INVALID ) ? u10BitFormat : u8BitFormat;
         *pOverlayPlaneFormat = u8BitFormat;
     }
 
@@ -2255,7 +2472,8 @@ namespace gamescope
 
         zwp_linux_buffer_params_v1_destroy( pBufferParams );
 
-        return new CWaylandFb{ this, pImportedBuffer };
+        int nDmabufFd = pDmaBuf->n_planes > 0 ? fcntl( pDmaBuf->fd[0], F_DUPFD_CLOEXEC, 0 ) : -1;
+        return new CWaylandFb{ this, pImportedBuffer, nDmabufFd };
     }
 
     bool CWaylandBackend::UsesModifiers() const
@@ -2307,9 +2525,58 @@ namespace gamescope
         return false;
     }
 
+    std::span<const uint32_t> CWaylandBackend::GetHostRefreshRates() const
+    {
+        const uint32_t uCount = m_uHostRefreshRateCount;
+        if ( uCount < 2 )
+            return std::span<const uint32_t>{};
+        return std::span<const uint32_t>{ m_HostRefreshRates.data(), uCount };
+    }
+
+    bool CWaylandBackend::HackTemporarySetDynamicRefresh( int nRefresh )
+    {
+        if ( !m_pHostRefresh )
+            return false;
+        SyncHostRefreshTarget();
+        return true;
+    }
+
+    void CWaylandBackend::SyncHostRefreshTarget()
+    {
+        if ( !m_pHostRefresh )
+            return;
+        const int nFrameRate = steamcompmgr_get_app_target_fps();
+        const int nRefresh = steamcompmgr_get_app_dynamic_refresh();
+        if ( nRefresh == m_nSentHostRefresh && nFrameRate == m_nSentHostFrameRate )
+            return;
+        xdg_log.infof( "Asking the host for %dhz at %dfps", nRefresh, nFrameRate );
+        droiddeck_refresh_v1_set_target( m_pHostRefresh, nRefresh, nFrameRate );
+        m_nSentHostRefresh = nRefresh;
+        m_nSentHostFrameRate = nFrameRate;
+    }
+
+    void CWaylandBackend::Wayland_Refresh_Rate( droiddeck_refresh_v1 *pRefresh, uint32_t uRefresh )
+    {
+        m_PendingHostRefreshRates.push_back( uRefresh );
+    }
+    void CWaylandBackend::Wayland_Refresh_Done( droiddeck_refresh_v1 *pRefresh )
+    {
+        std::sort( m_PendingHostRefreshRates.begin(), m_PendingHostRefreshRates.end() );
+        const uint32_t uCount = std::min<size_t>( m_PendingHostRefreshRates.size(), m_HostRefreshRates.size() );
+        m_uHostRefreshRateCount = 0;
+        std::copy_n( m_PendingHostRefreshRates.begin(), uCount, m_HostRefreshRates.begin() );
+        m_uHostRefreshRateCount = uCount;
+        m_PendingHostRefreshRates.clear();
+        steamcompmgr_display_rates_changed();
+        force_repaint();
+    }
+
     bool CWaylandBackend::SupportsExplicitSync() const
     {
-        return true;
+        // GAMESCOPE_DISABLE_EXPLICIT_SYNC=1: a kernel without DRM_IOCTL_SYNCOBJ_EVENTFD (before
+        // Linux 6.6) cannot signal the timelines, so clients use implicit sync instead.
+        const char *pszDisable = getenv( "GAMESCOPE_DISABLE_EXPLICIT_SYNC" );
+        return !( pszDisable && *pszDisable == '1' );
     }
 
     bool CWaylandBackend::IsPaused() const
@@ -2334,13 +2601,17 @@ namespace gamescope
 
         // XXX: We should do this a better way that handles per-window and appid stuff
         // down the line
-        if ( cv_hdr_enabled && GetCurrentConnector()->GetHDRInfo().bExposeHDRSupport )
+        if ( !GetCurrentConnector()->GetHDRInfo().bExposeHDRSupport )
+        {
+            setenv( "DXVK_HDR", "0", true );
+        }
+        else if ( cv_hdr_enabled )
         {
             setenv( "DXVK_HDR", "1", true );
         }
         else
         {
-            setenv( "DXVK_HDR", "0", true );
+            unsetenv( "DXVK_HDR" );
         }
 
         WritePatchedEdid( GetCurrentConnector()->GetRawEDID(), GetCurrentConnector()->GetHDRInfo(), false );
@@ -2418,6 +2689,15 @@ namespace gamescope
 
         UpdateCursor();
     }
+    void CWaylandBackend::SetCursorPositionHint( wl_fixed_t fSurfaceX, wl_fixed_t fSurfaceY )
+    {
+        if ( !m_pLockedPointer )
+            return;
+
+        zwp_locked_pointer_v1_set_cursor_position_hint( m_pLockedPointer, fSurfaceX, fSurfaceY );
+        wl_surface_commit( m_pLockedSurface );
+    }
+
     void CWaylandBackend::SetRelativeMouseMode( wl_surface *pSurface, bool bRelative )
     {
         if ( !m_pPointer )
@@ -2462,10 +2742,15 @@ namespace gamescope
         if ( !m_pPointer )
             return;
 
-		if ( cv_wayland_mouse_warp_without_keyboard_focus )
-			bUseHostCursor = m_bPointerLocked && !m_bKeyboardEntered && m_pDefaultCursorSurface;
-		else
-			bUseHostCursor = !m_bKeyboardEntered && m_pDefaultCursorSurface;
+        bUseHostCursor = CursorShouldUseHostFallback(
+            cv_wayland_mouse_warp_without_keyboard_focus.Get(), m_bPointerLocked,
+            m_bKeyboardEntered, m_pDefaultCursorSurface != nullptr );
+
+        if ( !CursorShouldBeForwardedToHost( cv_cursor_composite.Get(), bUseHostCursor ) )
+        {
+            wl_pointer_set_cursor( m_pPointer, m_uPointerEnterSerial, nullptr, 0, 0 );
+            return;
+        }
 
         if ( bUseHostCursor )
         {
@@ -2541,6 +2826,17 @@ namespace gamescope
             wl_output_add_listener( pOutput , &s_OutputListener, this );
             m_pOutputs.emplace( std::make_pair<struct wl_output *, WaylandOutputInfo>( std::move( pOutput ), WaylandOutputInfo{} ) );
         }
+        else if ( droiddeck::ProducerAcquireEnabled() &&
+                  uVersion >= 1 && !strcmp( pInterface, droiddeck_frame_acquire_v1_interface.name ) && !m_pHostAcquire )
+        {
+            m_pHostAcquire = static_cast<droiddeck_frame_acquire_v1 *>(
+                wl_registry_bind( pRegistry, uName, &droiddeck_frame_acquire_v1_interface, 1u ) );
+        }
+        else if ( !strcmp( pInterface, droiddeck_refresh_v1_interface.name ) )
+        {
+            m_pHostRefresh = (droiddeck_refresh_v1 *)wl_registry_bind( pRegistry, uName, &droiddeck_refresh_v1_interface, 1u );
+            droiddeck_refresh_v1_add_listener( m_pHostRefresh, &s_RefreshListener, this );
+        }
         else if ( !strcmp( pInterface, frog_color_management_factory_v1_interface.name ) )
         {
             m_pFrogColorMgmtFactory = (frog_color_management_factory_v1 *)wl_registry_bind( pRegistry, uName, &frog_color_management_factory_v1_interface, 1u );
@@ -2607,6 +2903,8 @@ namespace gamescope
     }
     void CWaylandBackend::Wayland_Output_Mode( wl_output *pOutput, uint32_t uFlags, int32_t nWidth, int32_t nHeight, int32_t nRefresh )
     {
+        if ( NestedRefreshFollowsHost() && m_pOutputs[ pOutput ].nRefresh != nRefresh )
+            force_repaint();
         m_pOutputs[ pOutput ].nRefresh = nRefresh;
     }
     void CWaylandBackend::Wayland_Output_Done( wl_output *pOutput )
@@ -2858,7 +3156,22 @@ namespace gamescope
             abort();
         }
 
-        CFunctionWaitable waitable( nFD );
+        // The compositor's connection: a hang-up says why (the protocol error, if one was posted).
+        class CDisplayWaitable final : public IWaitable
+        {
+        public:
+            CDisplayWaitable( int nFD, wl_display *pDisplay ) : m_nFD{ nFD }, m_pDisplay{ pDisplay } {}
+            int GetFD() final { return m_nFD; }
+            void OnPollHangUp() final
+            {
+                LogDisplayError( "The Wayland compositor closed gamescope's connection (input thread)", m_pDisplay );
+                IWaitable::OnPollHangUp();
+            }
+        private:
+            int m_nFD;
+            wl_display *m_pDisplay;
+        };
+        CDisplayWaitable waitable( nFD, m_pBackend->GetDisplay() );
         m_Waiter.AddWaitable( &waitable );
 
         int nRet = 0;
@@ -2897,6 +3210,8 @@ namespace gamescope
                 LogDisplayError( "Failed to read events on input thread", m_pBackend->GetDisplay() );
                 abort();
             }
+
+            nudge_steamcompmgr();
         }
     }
 
@@ -3067,6 +3382,81 @@ namespace gamescope
                 wl_keyboard_add_listener( m_pKeyboard, &s_KeyboardListener, this );
             }
         }
+
+        if ( !!( uCapabilities & WL_SEAT_CAPABILITY_TOUCH ) != !!m_pTouch )
+        {
+            if ( m_pTouch )
+            {
+                wl_touch_release( m_pTouch );
+                m_pTouch = nullptr;
+                m_TouchSurfaces.clear();
+            }
+            else
+            {
+                m_pTouch = wl_seat_get_touch( m_pSeat );
+                wl_touch_add_listener( m_pTouch, &s_TouchListener, this );
+            }
+        }
+    }
+
+
+
+    bool CWaylandInputThread::TouchToOutput( wl_surface *pSurface, wl_fixed_t fX, wl_fixed_t fY, double *pflX, double *pflY )
+    {
+        if ( !pSurface || !IsGamescopeToplevel( pSurface ) )
+            return false;
+        CWaylandPlane *pPlane = (CWaylandPlane *)wl_surface_get_user_data( pSurface );
+        if ( !pPlane )
+            return false;
+        auto oState = pPlane->GetCurrentState();
+        if ( !oState || !g_nOutputWidth || !g_nOutputHeight )
+            return false;
+        uint32_t uScale = oState->uFractionalScale;
+        *pflX = ( wl_fixed_to_double( fX ) * uScale / 120.0 + oState->nDestX ) / g_nOutputWidth;
+        *pflY = ( wl_fixed_to_double( fY ) * uScale / 120.0 + oState->nDestY ) / g_nOutputHeight;
+        return true;
+    }
+
+    void CWaylandInputThread::Wayland_Touch_Down( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, wl_surface *pSurface, int32_t nId, wl_fixed_t fX, wl_fixed_t fY )
+    {
+        double flX, flY;
+        if ( !TouchToOutput( pSurface, fX, fY, &flX, &flY ) )
+            return;
+        m_TouchSurfaces[ nId ] = pSurface;
+        wlserver_lock();
+        wlserver_touchdown( flX, flY, nId + 1, ++m_uFakeTimestamp );
+        wlserver_unlock();
+    }
+    void CWaylandInputThread::Wayland_Touch_Up( wl_touch *pTouch, uint32_t uSerial, uint32_t uTime, int32_t nId )
+    {
+        if ( m_TouchSurfaces.erase( nId ) == 0 )
+            return;
+        wlserver_lock();
+        wlserver_touchup( nId + 1, ++m_uFakeTimestamp );
+        wlserver_unlock();
+    }
+    void CWaylandInputThread::Wayland_Touch_Motion( wl_touch *pTouch, uint32_t uTime, int32_t nId, wl_fixed_t fX, wl_fixed_t fY )
+    {
+        auto it = m_TouchSurfaces.find( nId );
+        if ( it == m_TouchSurfaces.end() )
+            return;
+        double flX, flY;
+        if ( !TouchToOutput( it->second, fX, fY, &flX, &flY ) )
+            return;
+        wlserver_lock();
+        wlserver_touchmotion( flX, flY, nId + 1, ++m_uFakeTimestamp );
+        wlserver_unlock();
+    }
+    void CWaylandInputThread::Wayland_Touch_Frame( wl_touch *pTouch )
+    {
+    }
+    void CWaylandInputThread::Wayland_Touch_Cancel( wl_touch *pTouch )
+    {
+        wlserver_lock();
+        for ( auto &[ nId, pSurface ] : m_TouchSurfaces )
+            wlserver_touchup( nId + 1, ++m_uFakeTimestamp );
+        wlserver_unlock();
+        m_TouchSurfaces.clear();
     }
 
     void CWaylandInputThread::Wayland_Seat_Name( wl_seat *pSeat, const char *pName )
@@ -3127,7 +3517,10 @@ namespace gamescope
         double flY = ( wl_fixed_to_double( fSurfaceY ) * uScale / 120.0 + oState->nDestY ) / g_nOutputHeight;
 
         wlserver_lock();
-        wlserver_touchmotion( flX, flY, 0, ++m_uFakeTimestamp );
+
+
+
+        wlserver_touchmotion( flX, flY, 0, ++m_uFakeTimestamp, true );
         wlserver_unlock();
     }
     void CWaylandInputThread::Wayland_Pointer_Button( wl_pointer *pPointer, uint32_t uSerial, uint32_t uTime, uint32_t uButton, uint32_t uState )

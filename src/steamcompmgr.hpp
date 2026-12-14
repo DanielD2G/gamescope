@@ -85,6 +85,7 @@ public:
 	}
 
 	void UpdatePosition();
+	void QueryRootPosition( int *pX, int *pY );
 
 	bool isHidden() { return wlserver.bCursorHidden || m_imageEmpty; }
 	bool imageEmpty() const { return m_imageEmpty; }
@@ -109,6 +110,7 @@ private:
 
 	int m_x = 0, m_y = 0;
 	bool m_bConstrained = false;
+	uint64_t m_ulLastPointerQuery = 0;
 	int m_hotspotX = 0, m_hotspotY = 0;
 
 	gamescope::OwningRc<CVulkanTexture> m_texture;
@@ -172,6 +174,7 @@ static constexpr uint32_t MangoappControlMsgType( uint32_t uMsgType )
 static_assert( MangoappControlMsgType( k_uMangoappLegacyMsgType ) == k_uMangoappControlMsgType );
 
 extern void mangoapp_update( uint64_t visible_frametime, uint64_t app_frametime_ns, uint64_t latency_ns, uint32_t uMsgType = k_uMangoappLegacyMsgType );
+extern void droiddeck_hud_app_frame( uint64_t ulNow );
 extern void mangoapp_nudge_app_frame( uint32_t uMsgType, uint64_t ulNow );
 extern void mangoapp_set_connector_snapshots( std::unordered_map<uint32_t, MangoappSnapshot_t> snapshots );
 extern void mangoapp_drop_stream( uint32_t uMsgType );
@@ -199,4 +202,7 @@ MouseCursor *steamcompmgr_get_server_cursor(uint32_t serverId);
 
 extern gamescope::ConVar<bool> cv_tearing_enabled;
 
+extern int steamcompmgr_get_app_target_fps();
+extern int steamcompmgr_get_app_dynamic_refresh();
+extern void steamcompmgr_display_rates_changed();
 extern void steamcompmgr_set_app_refresh_cycle_override( gamescope::GamescopeScreenType type, int override_fps, bool change_refresh, bool change_fps_cap );

@@ -9,6 +9,8 @@
 
 #include <functional>
 #include <mutex>
+#include <typeinfo>
+#include <stdio.h>
 
 #include "log.hpp"
 
@@ -30,7 +32,14 @@ namespace gamescope
         virtual void OnPollPri() {}
         virtual void OnPollHangUp()
         {
-            g_WaitableLog.errorf( "IWaitable hung up. Aborting." );
+            // Which one: its class and what its descriptor is (a socket, a pipe, an eventfd...).
+            int nFD = GetFD();
+            char szPath[64], szTarget[256] = "?";
+            snprintf( szPath, sizeof( szPath ), "/proc/self/fd/%d", nFD );
+            ssize_t nLen = nFD >= 0 ? readlink( szPath, szTarget, sizeof( szTarget ) - 1 ) : -1;
+            if ( nLen >= 0 )
+                szTarget[nLen] = '\0';
+            g_WaitableLog.errorf( "IWaitable hung up: %s, fd %d -> %s. Aborting.", typeid( *this ).name(), nFD, szTarget );
             abort();
         }
 

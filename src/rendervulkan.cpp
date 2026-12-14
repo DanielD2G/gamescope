@@ -12,6 +12,9 @@
 #include <deque>
 #include <dlfcn.h>
 #include "vulkan_include.h"
+#include "nested_swapchain.hpp"
+#include "dmabuf_import.hpp"
+#include "nested_surface_format.hpp"
 #include "Utils/Algorithm.h"
 
 #if defined(__linux__)
@@ -37,6 +40,7 @@
 #include "steamcompmgr.hpp"
 #include "log.hpp"
 #include "Utils/Process.h"
+#include "output_image_pick.hpp"
 
 #include "cs_composite_blit.h"
 #include "cs_composite_blur.h"
@@ -316,6 +320,36 @@ bool CVulkanDevice::BInit(VkInstance instance, VkSurfaceKHR surface)
 		return false;
 	if (!createShaders())
 		return false;
+	{
+		// One composite pipeline up front: a driver that refuses it with the immutable YCbCr
+		// samplers gets the layout without them (NV12 textures then sample without conversion).
+		if ( getenv( "GAMESCOPE_NO_YCBCR_SAMPLERS" ) && *getenv( "GAMESCOPE_NO_YCBCR_SAMPLERS" ) == '1' )
+		{
+			vk_log.infof( "GAMESCOPE_NO_YCBCR_SAMPLERS=1: composite layout without immutable YCbCr samplers" );
+			vk.DestroyPipelineLayout( device(), m_pipelineLayout, nullptr );
+			vk.DestroyDescriptorSetLayout( device(), m_descriptorSetLayout, nullptr );
+			m_bYcbcrImmutableSamplers = false;
+			if ( !createLayouts() )
+				return false;
+		}
+		// Forced off: no probe. Through Venus a pipeline the host refused can still come back as a
+		// handle, and destroying it later is a command the render server rejects - it killed the
+		// whole vtest context (Mali-G615: "vkDestroyPipeline resulted in CS error", exit 137).
+		VkPipeline probe = m_bYcbcrImmutableSamplers ? compilePipeline( 1, 0, SHADER_TYPE_BLIT, 1, 0, 0, 0, false ) : VK_NULL_HANDLE;
+		if ( probe == VK_NULL_HANDLE && m_bYcbcrImmutableSamplers )
+		{
+			vk_log.errorf( "composite pipeline refused; retrying without immutable YCbCr samplers" );
+			vk.DestroyPipelineLayout( device(), m_pipelineLayout, nullptr );
+			vk.DestroyDescriptorSetLayout( device(), m_descriptorSetLayout, nullptr );
+			m_bYcbcrImmutableSamplers = false;
+			if ( !createLayouts() )
+				return false;
+			probe = compilePipeline( 1, 0, SHADER_TYPE_BLIT, 1, 0, 0, 0, false );
+			vk_log.infof( "composite pipeline without immutable YCbCr samplers: %s", probe ? "accepted" : "STILL refused" );
+		}
+		// The probe is kept, never destroyed (see above): one pipeline.
+		(void)probe;
+	}
 	if (!createScratchResources())
 		return false;
 
@@ -432,6 +466,9 @@ bool CVulkanDevice::selectPhysDev(VkSurfaceKHR surface)
 	return true;
 }
 
+// Stands in for VK_NULL_HANDLE in descriptor slots when the device has no nullDescriptor.
+static gamescope::OwningRc<CVulkanTexture> s_nullDescriptorFallback;
+
 bool CVulkanDevice::createDevice()
 {
 	uint32_t supportedExtensionCount;
@@ -450,12 +487,24 @@ bool CVulkanDevice::createDevice()
 	bool hasDrmProps = vulkan_has_drm_props();
 	bool supportsForeignQueue = false;
 	bool supportsHDRMetadata = false;
+	bool presentIdExtension = false;
+	bool presentWaitExtension = false;
 	for (const auto& ext : m_supportedExts) {
 		if ( strcmp(ext.extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) == 0 )
 			m_bSupportsModifiers = true;
 
+		if ( strcmp(ext.extensionName, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) == 0 )
+			m_bSupportsNullDescriptor = true;
+
 		if ( strcmp(ext.extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0 )
 			supportsForeignQueue = true;
+
+		if ( strcmp(ext.extensionName, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME) == 0 )
+			m_bSupportsMutableSwapchain = true;
+		if ( strcmp(ext.extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0 )
+			presentIdExtension = true;
+		if ( strcmp(ext.extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0 )
+			presentWaitExtension = true;
 
 		if ( strcmp(ext.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0 )
 			supportsHDRMetadata = true;
@@ -539,6 +588,14 @@ bool CVulkanDevice::createDevice()
 
 	float queuePriorities = 1.0f;
 
+
+
+
+	const char *pszForceRealtime = getenv( "GAMESCOPE_FORCE_VULKAN_REALTIME" );
+	const bool useRealtimeVulkanQueue = gamescope::Process::HasCapSysNice() || ( pszForceRealtime && atoi( pszForceRealtime ) != 0 );
+	if ( useRealtimeVulkanQueue && !gamescope::Process::HasCapSysNice() )
+		fprintf( stderr, "gamescope: requesting realtime-priority Vulkan queues without CAP_SYS_NICE (GAMESCOPE_FORCE_VULKAN_REALTIME)\n" );
+
 	VkDeviceQueueGlobalPriorityCreateInfoEXT queueCreateInfoEXT = {
 		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
 		.pNext = nullptr,
@@ -549,14 +606,14 @@ bool CVulkanDevice::createDevice()
 	{
 		{
 			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-			.pNext = gamescope::Process::HasCapSysNice() ? &queueCreateInfoEXT : nullptr,
+			.pNext = useRealtimeVulkanQueue ? &queueCreateInfoEXT : nullptr,
 			.queueFamilyIndex = m_queueFamily,
 			.queueCount = 1,
 			.pQueuePriorities = &queuePriorities
 		},
 		{
 			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-			.pNext = gamescope::Process::HasCapSysNice() ? &queueCreateInfoEXT : nullptr,
+			.pNext = useRealtimeVulkanQueue ? &queueCreateInfoEXT : nullptr,
 			.queueFamilyIndex = m_generalQueueFamily,
 			.queueCount = 1,
 			.pQueuePriorities = &queuePriorities
@@ -568,10 +625,24 @@ bool CVulkanDevice::createDevice()
 	if ( GetBackend()->UsesVulkanSwapchain() )
 	{
 		enabledExtensions.push_back( VK_KHR_SWAPCHAIN_EXTENSION_NAME );
-		enabledExtensions.push_back( VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME );
+		if ( m_bSupportsMutableSwapchain )
+			enabledExtensions.push_back( VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME );
 
-		enabledExtensions.push_back( VK_KHR_PRESENT_ID_EXTENSION_NAME );
-		enabledExtensions.push_back( VK_KHR_PRESENT_WAIT_EXTENSION_NAME );
+		if ( presentIdExtension && presentWaitExtension )
+		{
+			VkPhysicalDevicePresentWaitFeaturesKHR wait = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR };
+			VkPhysicalDevicePresentIdFeaturesKHR id = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .pNext = &wait };
+			VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &id };
+			vk.GetPhysicalDeviceFeatures2( physDev(), &features );
+			m_bSupportsPresentWait = id.presentId && wait.presentWait;
+		}
+		if ( m_bSupportsPresentWait )
+		{
+			enabledExtensions.push_back( VK_KHR_PRESENT_ID_EXTENSION_NAME );
+			enabledExtensions.push_back( VK_KHR_PRESENT_WAIT_EXTENSION_NAME );
+		}
+		else
+			vk_log.infof( "Using FIFO acquire pacing; presentation timestamps unavailable" );
 
 		if ( supportsHDRMetadata )
 			enabledExtensions.push_back( VK_EXT_HDR_METADATA_EXTENSION_NAME );
@@ -588,7 +659,10 @@ bool CVulkanDevice::createDevice()
 
 	enabledExtensions.push_back( VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME );
 
-	enabledExtensions.push_back( VK_EXT_ROBUSTNESS_2_EXTENSION_NAME );
+	if ( m_bSupportsNullDescriptor )
+		enabledExtensions.push_back( VK_EXT_ROBUSTNESS_2_EXTENSION_NAME );
+	else
+		vk_log.infof( "no VK_EXT_robustness2: unused descriptor slots use a 1x1 texture" );
 #if 0
 	enabledExtensions.push_back( VK_KHR_MAINTENANCE_5_EXTENSION_NAME );
 #endif
@@ -646,7 +720,7 @@ bool CVulkanDevice::createDevice()
 
 	VkPhysicalDeviceFeatures2 features2 = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-		.pNext = &presentIdFeatures,
+		.pNext = m_bSupportsPresentWait ? static_cast<void *>( &presentIdFeatures ) : static_cast<void *>( &features13 ),
 		.features = {
 			.shaderInt16 = m_bSupportsFp16,
 		},
@@ -677,19 +751,20 @@ bool CVulkanDevice::createDevice()
 
 	VkPhysicalDeviceRobustness2FeaturesEXT robustness2Features = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
-		.pNext = std::exchange(features2.pNext, &robustness2Features),
 		.nullDescriptor = VK_TRUE,
 	};
+	if ( m_bSupportsNullDescriptor )
+		robustness2Features.pNext = std::exchange(features2.pNext, &robustness2Features);
 
 	VkResult res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
-	if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
+	if ( res == VK_ERROR_NOT_PERMITTED_KHR && useRealtimeVulkanQueue )
 	{
 		fprintf(stderr, "vkCreateDevice failed with a high-priority queue (general + compute). Falling back to regular priority (general).\n");
 		queueCreateInfos[1].pNext = nullptr;
 		res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
 
 
-		if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
+		if ( res == VK_ERROR_NOT_PERMITTED_KHR && useRealtimeVulkanQueue )
 		{
 			fprintf(stderr, "vkCreateDevice failed with a high-priority queue (compute). Falling back to regular priority (all).\n");
 			queueCreateInfos[0].pNext = nullptr;
@@ -825,7 +900,7 @@ bool CVulkanDevice::createLayouts()
 			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			.descriptorCount = VKR_SAMPLER_SLOTS,
 			.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-			.pImmutableSamplers = ycbcrSamplers.data(),
+			.pImmutableSamplers = m_bYcbcrImmutableSamplers ? ycbcrSamplers.data() : nullptr,
 		},
 		VkDescriptorSetLayoutBinding {
 			.binding = 5,
@@ -950,6 +1025,8 @@ bool CVulkanDevice::createPools()
 	return true;
 }
 
+static std::string s_shaderCaps[SHADER_TYPE_COUNT];
+
 bool CVulkanDevice::createShaders()
 {
 	struct ShaderInfo_t
@@ -964,8 +1041,9 @@ bool CVulkanDevice::createShaders()
 	SHADER(BLUR, cs_composite_blur);
 	SHADER(BLUR_COND, cs_composite_blur_cond);
 	SHADER(BLUR_FIRST_PASS, cs_gaussian_blur_horizontal);
-	// The one pixel layout is only measured on Adreno, every other vendor keeps the quad swizzle.
-	if (m_uVendorID == 0x5143) /* Qualcomm */
+	// PowerVR rejects the quad-swizzled RCAS for 3+ layers with YCbCr mask 2.
+	// The existing one-pixel shader compiles those variants and covers the same 16x16 tile.
+	if (m_uVendorID == 0x5143 || m_uVendorID == 0x1010) /* Qualcomm or Imagination */
 	{
 		SHADER(RCAS, cs_composite_rcas_1px);
 	}
@@ -994,6 +1072,25 @@ bool CVulkanDevice::createShaders()
 			.codeSize = shaderInfos[i].size,
 			.pCode = shaderInfos[i].spirv,
 		};
+
+		// The SPIR-V capabilities each shader declares, for the log when its pipeline is refused.
+		{
+			const uint32_t *pWords = shaderInfos[i].spirv;
+			size_t nWords = shaderInfos[i].size / sizeof(uint32_t);
+			std::string &sCaps = s_shaderCaps[i];
+			sCaps.clear();
+			for ( size_t w = 5; w < nWords; )
+			{
+				uint32_t uLen = pWords[w] >> 16;
+				if ( !uLen )
+					break;
+				if ( ( pWords[w] & 0xffffu ) == 17 /* OpCapability */ && w + 1 < nWords )
+					sCaps += " " + std::to_string( pWords[w + 1] );
+				else if ( ( pWords[w] & 0xffffu ) == 54 /* OpFunction: past the header */ )
+					break;
+				w += uLen;
+			}
+		}
 
 		VkResult res = vk.CreateShaderModule(device(), &shaderCreateInfo, nullptr, &m_shaderModules[i]);
 		if ( res != VK_SUCCESS )
@@ -1195,6 +1292,15 @@ VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMas
 	VkResult res = vk.CreateComputePipelines(device(), VK_NULL_HANDLE, 1, &computePipelineCreateInfo, nullptr, &result);
 	if (res != VK_SUCCESS) {
 		vk_errorf( res, "vkCreateComputePipelines failed" );
+		// Which pipeline, once per shader type: a vendor driver through Venus may refuse one variant only.
+		static uint32_t s_uLoggedTypes = 0;
+		if ( !( s_uLoggedTypes & ( 1u << ( (uint32_t)type & 31u ) ) ) )
+		{
+			s_uLoggedTypes |= 1u << ( (uint32_t)type & 31u );
+			vk_log.errorf( "  failing compute pipeline: shader type %u, layers %u, ycbcr mask 0x%x, blur layers %u, colorspace mask 0x%x, output eotf %u, itm %u, fp16 %d, SPIR-V capabilities:%s",
+				(uint32_t)type, layerCount, ycbcrMask, blur_layer_count, colorspace_mask, (uint32_t)output_eotf, (uint32_t)itm_enable, m_bSupportsFp16 ? 1 : 0,
+				(uint32_t)type < SHADER_TYPE_COUNT ? s_shaderCaps[type].c_str() : "" );
+		}
 		return VK_NULL_HANDLE;
 	}
 
@@ -1278,7 +1384,26 @@ int32_t CVulkanDevice::findMemoryType( VkMemoryPropertyFlags properties, uint32_
 		
 		return i;
 	}
-	
+
+	// A device that lists its host-visible memory without DEVICE_LOCAL (the Mali bridge models a
+	// unified-memory GPU that way, as a discrete one would) still has it all on the GPU: settle for
+	// host-visible memory rather than fail ("findMemoryType failed", then no backend).
+	if ( properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT )
+	{
+		int32_t nFallback = findMemoryType( properties & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, requiredTypeBits );
+		static bool s_bLogged = false;
+		if ( !s_bLogged )
+		{
+			s_bLogged = true;
+			vk_log.infof( "no memory type with properties 0x%x in type bits 0x%x; without DEVICE_LOCAL: %d", properties, requiredTypeBits, nFallback );
+		}
+		if ( nFallback >= 0 )
+			return nFallback;
+	}
+
+	vk_log.errorf( "findMemoryType: no memory type with properties 0x%x in type bits 0x%x (%u types)", properties, requiredTypeBits, m_memoryProperties.memoryTypeCount );
+	for ( uint32_t i = 0; i < m_memoryProperties.memoryTypeCount; i++ )
+		vk_log.errorf( "  memory type %u: flags 0x%x heap %u", i, m_memoryProperties.memoryTypes[ i ].propertyFlags, m_memoryProperties.memoryTypes[ i ].heapIndex );
 	return -1;
 }
 
@@ -1795,6 +1920,8 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
 		imageDescriptors[i].sampler = m_device->sampler(m_samplerState[i]);
 		imageDescriptors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		ycbcrImageDescriptors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		if ( !m_device->ycbcrImmutableSamplers() )
+			ycbcrImageDescriptors[i].sampler = imageDescriptors[i].sampler;
 		if (m_boundTextures[i] == nullptr)
 			continue;
 
@@ -1824,6 +1951,15 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
 		lut3DDescriptor[i].sampler = m_device->sampler(nearestState);
 		lut3DDescriptor[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		lut3DDescriptor[i].imageView = m_lut3D[i] ? m_lut3D[i]->srgbView() : VK_NULL_HANDLE;
+	}
+
+	if ( !m_device->supportsNullDescriptor() && s_nullDescriptorFallback != nullptr )
+	{
+		VkImageView fallback = s_nullDescriptorFallback->srgbView();
+		for (auto &d : imageDescriptors) if (d.imageView == VK_NULL_HANDLE) d.imageView = fallback;
+		for (auto &d : ycbcrImageDescriptors) if (d.imageView == VK_NULL_HANDLE) d.imageView = fallback;
+		for (auto &d : shaperLutDescriptor) if (d.imageView == VK_NULL_HANDLE) d.imageView = fallback;
+		for (auto &d : lut3DDescriptor) if (d.imageView == VK_NULL_HANDLE) d.imageView = fallback;
 	}
 
 	if (!m_target->isYcbcr())
@@ -2196,8 +2332,27 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 			return false;
 		}
 
-		if ( res == VK_SUCCESS &&
-		     ( externalImageProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT ) )
+		bool importable = res == VK_SUCCESS &&
+		    ( externalImageProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT );
+		if ( gamescope::RetryPowerVRLinearQuery( g_device.vendorID(), imageInfo.format,
+		        pDMA->modifier, pDMA->n_planes, imageInfo.flags, res ) )
+		{
+			// PowerVR's mutable-format query rejects this linear import even though
+			// explicit-layout imports and UNORM/sRGB GPU sampling work. Query the base
+			// format without changing the image we actually create or its supplied stride.
+			VkImageCreateInfo baseFormat = imageInfo;
+			baseFormat.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+			baseFormat.pNext = nullptr;
+			res = getModifierProps( &baseFormat, pDMA->modifier, &externalImageProperties );
+			importable = res == VK_SUCCESS &&
+			    ( externalImageProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT );
+		}
+		if ( !importable && g_device.vendorID() == 0x1010 )
+		{
+			vk_log.errorf( "PowerVR DMA-BUF modifier is not importable; refusing a different tiling" );
+			return false;
+		}
+		if ( importable )
 		{
 			modifierInfo = {
 				.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
@@ -2218,6 +2373,8 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 	}
 
 	std::vector<uint64_t> modifiers = {};
+	std::vector<uint64_t> unexportable = {};
+	bool linearRejected = false;
 	// TODO(JoshA): Move this code to backend for making flippable image.
 	if ( GetBackend()->UsesModifiers() && flags.bFlippable && g_device.supportsModifiers() && !pDMA )
 	{
@@ -2235,9 +2392,19 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 		else
 		{
 			std::span<const uint64_t> modifiers = GetBackend()->GetSupportedModifiers( drmFormat );
-			assert( !modifiers.empty() );
-			possibleModifiers = modifiers.data();
-			numPossibleModifiers = modifiers.size();
+			if ( modifiers.empty() )
+			{
+				// The nested backend offered no modifier for this format (a game's buffer on Venus,
+				// NieR Replicant on a Pixel 9a): linear instead of the assert that ended the session.
+				vk_log.errorf( "flippable image: the backend offers no modifier for DRM format 0x%x; trying linear", drmFormat );
+				possibleModifiers = &linear;
+				numPossibleModifiers = 1;
+			}
+			else
+			{
+				possibleModifiers = modifiers.data();
+				numPossibleModifiers = modifiers.size();
+			}
 		}
 
 		for ( size_t i = 0; i < numPossibleModifiers; i++ )
@@ -2249,19 +2416,50 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 			};
 			res = getModifierProps( &imageInfo, modifier, &externalFormatProps );
 			if ( res == VK_ERROR_FORMAT_NOT_SUPPORTED )
+			{
+				linearRejected |= modifier == DRM_FORMAT_MOD_LINEAR;
 				continue;
+			}
 			else if ( res != VK_SUCCESS ) {
 				vk_errorf( res, "getModifierProps failed" );
 				return false;
 			}
 
 			if ( !( externalFormatProps.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT ) )
+			{
+				vk_log.infof( "flippable image: modifier 0x%" PRIx64 " for DRM format 0x%x supported but not reported exportable (features 0x%x)",
+					modifier, drmFormat, externalFormatProps.externalMemoryProperties.externalMemoryFeatures );
+				unexportable.push_back( modifier );
 				continue;
+			}
 
 			modifiers.push_back( modifier );
 		}
 
-		assert( modifiers.size() > 0 );
+		// A driver that supports the modifier but leaves EXPORTABLE out (the Mali bridge forwards the
+		// phone's own driver's answer) can still export the memory as a dma-buf: the bridge's
+		// swapchains do exactly that. Try those rather than assert (rendervulkan.cpp, CVulkanTexture::BInit).
+		if ( modifiers.empty() && !unexportable.empty() )
+		{
+			vk_log.errorf( "flippable image: no modifier reported exportable for DRM format 0x%x; trying %zu supported one(s) anyway",
+				drmFormat, unexportable.size() );
+			modifiers = unexportable;
+		}
+		// An r32p1 Mali driver (G610, Vulkan 1.1) behind the Mali bridge answers every modifier query
+		// with VK_ERROR_FORMAT_NOT_SUPPORTED, yet the bridge makes such an image without the handle type
+		// and exports it through a dma-heap. Linear, when the backend offered it, is tried rather than
+		// giving up; if the image cannot be made, BInit fails as before (Xiaomi 13T, AR24).
+		if ( modifiers.empty() && linearRejected )
+		{
+			vk_log.errorf( "flippable image: the driver supports none of the %zu modifier(s) offered for DRM format 0x%x; trying linear anyway",
+				numPossibleModifiers, drmFormat );
+			modifiers.push_back( DRM_FORMAT_MOD_LINEAR );
+		}
+		if ( modifiers.empty() )
+		{
+			vk_log.errorf( "flippable image: no usable modifier for DRM format 0x%x (%zu offered by the backend)", drmFormat, numPossibleModifiers );
+			return false;
+		}
 
 		modifierListInfo = {
 			.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
@@ -2315,6 +2513,22 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 
 	m_format = imageInfo.format;
 
+	VkMemoryFdPropertiesKHR fdProperties = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+	};
+	if ( pDMA )
+	{
+		if ( !g_device.vk.GetMemoryFdPropertiesKHR )
+			return false;
+		res = g_device.vk.GetMemoryFdPropertiesKHR( g_device.device(),
+		    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, pDMA->fd[0], &fdProperties );
+		if ( res != VK_SUCCESS )
+		{
+			vk_errorf( res, "vkGetMemoryFdPropertiesKHR failed" );
+			return false;
+		}
+	}
+
 	res = g_device.vk.CreateImage(g_device.device(), &imageInfo, nullptr, &m_vkImage);
 	if (res != VK_SUCCESS) {
 		vk_errorf( res, "vkCreateImage failed" );
@@ -2324,10 +2538,22 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 	VkMemoryRequirements memRequirements;
 	g_device.vk.GetImageMemoryRequirements(g_device.device(), m_vkImage, &memRequirements);
 
+	uint32_t memoryType = pDMA
+		? gamescope::DmabufMemoryType( g_device.memoryProperties(), memRequirements.memoryTypeBits,
+		    fdProperties.memoryTypeBits, properties )
+		: uint32_t( g_device.findMemoryType( properties, memRequirements.memoryTypeBits ) );
+	if ( memoryType == UINT32_MAX )
+	{
+		vk_log.errorf( "No compatible image memory type (image=0x%x, fd=0x%x)",
+		    memRequirements.memoryTypeBits, fdProperties.memoryTypeBits );
+		g_device.vk.DestroyImage( g_device.device(), m_vkImage, nullptr );
+		m_vkImage = VK_NULL_HANDLE;
+		return false;
+	}
 	VkMemoryAllocateInfo allocInfo = {
 		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
 		.allocationSize = memRequirements.size,
-		.memoryTypeIndex = uint32_t(g_device.findMemoryType(properties, memRequirements.memoryTypeBits)),
+		.memoryTypeIndex = memoryType,
 	};
 
 	m_size = allocInfo.allocationSize;
@@ -2420,6 +2646,13 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 	if ( res != VK_SUCCESS )
 	{
 		vk_errorf( res, "vkBindImageMemory failed" );
+		if ( pDMA )
+			vk_log.errorf( "DMA-BUF: %ux%u format=%u modifier=0x%" PRIx64
+			    " planes=%d stride=%u offset=%u tiling=%u allocation=%" PRIu64
+			    " memoryType=%u imageBits=0x%x fdBits=0x%x", width, height, imageInfo.format,
+			    pDMA->modifier, pDMA->n_planes, pDMA->stride[0], pDMA->offset[0], imageInfo.tiling,
+			    uint64_t( allocInfo.allocationSize ), allocInfo.memoryTypeIndex,
+			    memRequirements.memoryTypeBits, fdProperties.memoryTypeBits );
 		return false;
 	}
 
@@ -2652,7 +2885,7 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
 	return true;
 }
 
-bool CVulkanTexture::BInitFromSwapchain( VkImage image, uint32_t width, uint32_t height, VkFormat format )
+bool CVulkanTexture::BInitFromSwapchain( VkImage image, uint32_t width, uint32_t height, VkFormat format, bool transferOnly )
 {
 	m_drmFormat = VulkanFormatToDRM( format );
 	m_vkImage = image;
@@ -2664,6 +2897,12 @@ bool CVulkanTexture::BInitFromSwapchain( VkImage image, uint32_t width, uint32_t
 	m_contentWidth = width;
 	m_contentHeight = height;
 	m_bOutputImage = true;
+	if ( transferOnly )
+	{
+		// A copy destination needs no views (and the swapchain need not be mutable).
+		m_bInitialized = true;
+		return true;
+	}
 
 	VkImageViewCreateInfo createInfo = {
 		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -3086,7 +3325,7 @@ void vulkan_present_to_window( void )
 
 	VkPresentInfoKHR presentInfo = {
 		.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-		.pNext = &presentIdInfo,
+		.pNext = g_device.supportsPresentWait() ? &presentIdInfo : nullptr,
 		.swapchainCount = 1,
 		.pSwapchains = &g_output.swapChain,
 		.pImageIndices = &g_output.nOutImage,
@@ -3094,14 +3333,22 @@ void vulkan_present_to_window( void )
 
 	if ( g_device.vk.QueuePresentKHR( g_device.queue(), &presentInfo ) == VK_SUCCESS )
 	{
-		g_currentPresentWaitId = presentId;
-		g_currentPresentWaitId.notify_all();
+		if ( g_device.supportsPresentWait() )
+		{
+			g_currentPresentWaitId = presentId;
+			g_currentPresentWaitId.notify_all();
+		}
 	}
 	else
 		vulkan_remake_swapchain();
 
 	while ( !acquire_next_image() )
 		vulkan_remake_swapchain();
+	if ( !g_device.supportsPresentWait() )
+	{
+		// Estimated scheduling anchor after FIFO buffer acquisition, not presentation feedback.
+		GetVBlankTimer().MarkVBlank( get_time_in_nanos(), true );
+	}
 }
 
 gamescope::Rc<CVulkanTexture> vulkan_create_1d_lut(uint32_t size)
@@ -3211,10 +3458,29 @@ extern bool g_bOutputHDREnabled;
 
 bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
 {
-	uint32_t imageCount = pOutput->surfaceCaps.minImageCount + 1;
+	// Re-query on resize as well as initial creation.
+	if ( g_device.vk.GetPhysicalDeviceSurfaceCapabilitiesKHR( g_device.physDev(), pOutput->surface, &pOutput->surfaceCaps ) != VK_SUCCESS )
+		return false;
+	gamescope::NestedSwapchainConfig config;
+	if ( !gamescope::ChooseNestedSwapchainConfig( pOutput->surfaceCaps, g_device.supportsMutableSwapchain(), g_nOutputWidth, g_nOutputHeight, config ) )
+	{
+		vk_log.errorf( "Surface supports neither direct composition nor transfer presentation" );
+		return false;
+	}
+	pOutput->copyToSwapchain = config.copy;
+	g_nOutputWidth = config.extent.width;
+	g_nOutputHeight = config.extent.height;
+	uint32_t imageCount = config.imageCount;
 	uint32_t formatCount = pOutput->surfaceFormats.size();
 	uint32_t surfaceFormat = formatCount;
 	VkColorSpaceKHR preferredColorSpace = g_bOutputHDREnabled ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+
+	if ( !gamescope::ChooseNestedSDRCopySurfaceFormat( g_device.vendorID(), config.copy,
+	        g_bOutputHDREnabled, pOutput->surfaceFormats.data(), formatCount, surfaceFormat ) )
+	{
+		vk_log.errorf( "PowerVR copy composition requires an RGBA SDR surface" );
+		return false;
+	}
 
 	if ( surfaceFormat == formatCount )
 	{
@@ -3247,6 +3513,13 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
 	}
 	
 	if ( surfaceFormat == formatCount )
+	{
+		for ( surfaceFormat = 0; surfaceFormat < formatCount; ++surfaceFormat )
+			if ( pOutput->surfaceFormats[surfaceFormat].format == VK_FORMAT_R8G8B8A8_UNORM &&
+			     pOutput->surfaceFormats[surfaceFormat].colorSpace == preferredColorSpace )
+				break;
+	}
+	if ( surfaceFormat == formatCount )
 		return false;
 
 	VkFormat eVkFormat = pOutput->surfaceFormats[ surfaceFormat ].format;
@@ -3268,8 +3541,8 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
 
 	VkSwapchainCreateInfoKHR createInfo = {
 		.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-		.pNext = formats[0] != formats[1] ? &usageListInfo : nullptr,
-		.flags = formats[0] != formats[1] ? VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR : (VkSwapchainCreateFlagBitsKHR )0,
+		.pNext = !config.copy && formats[0] != formats[1] ? &usageListInfo : nullptr,
+		.flags = !config.copy && formats[0] != formats[1] ? VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR : (VkSwapchainCreateFlagBitsKHR )0,
 		.surface = pOutput->surface,
 		.minImageCount = imageCount,
 		.imageFormat = eVkFormat,
@@ -3279,10 +3552,10 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
 			.height = g_nOutputHeight,
 		},
 		.imageArrayLayers = 1,
-		.imageUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+		.imageUsage = config.usage,
 		.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
 		.preTransform = pOutput->surfaceCaps.currentTransform,
-		.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+		.compositeAlpha = config.alpha,
 		.presentMode = VK_PRESENT_MODE_FIFO_KHR,
 		.clipped = VK_TRUE,
 	};
@@ -3296,12 +3569,30 @@ bool vulkan_make_swapchain( VulkanOutput_t *pOutput )
 	g_device.vk.GetSwapchainImagesKHR( g_device.device(), pOutput->swapChain, &imageCount, swapchainImages.data() );
 
 	pOutput->outputImages.resize(imageCount);
+	pOutput->presentationImages.clear();
+	if ( config.copy )
+	{
+		vk_log.infof( "Nested swapchain: composing offscreen and copying to FIFO presentation images" );
+		pOutput->presentationImages.resize(imageCount);
+	}
 
 	for ( uint32_t i = 0; i < pOutput->outputImages.size(); i++ )
 	{
 		pOutput->outputImages[i] = new CVulkanTexture();
 
-		if ( !pOutput->outputImages[i]->BInitFromSwapchain(swapchainImages[i], g_nOutputWidth, g_nOutputHeight, eVkFormat))
+		if ( config.copy )
+		{
+			CVulkanTexture::createFlags flags;
+			flags.bStorage = true;
+			flags.bSampled = true;
+			flags.bTransferSrc = true;
+			if ( !pOutput->outputImages[i]->BInit( g_nOutputWidth, g_nOutputHeight, 1, pOutput->uOutputFormat, flags ) )
+				return false;
+			pOutput->presentationImages[i] = new CVulkanTexture();
+			if ( !pOutput->presentationImages[i]->BInitFromSwapchain( swapchainImages[i], g_nOutputWidth, g_nOutputHeight, eVkFormat, true ) )
+				return false;
+		}
+		else if ( !pOutput->outputImages[i]->BInitFromSwapchain(swapchainImages[i], g_nOutputWidth, g_nOutputHeight, eVkFormat))
 			return false;
 	}
 
@@ -3327,6 +3618,10 @@ bool vulkan_remake_swapchain( void )
 	g_device.vk.QueueWaitIdle( g_device.queue() );
 
 	pOutput->outputImages.clear();
+	pOutput->presentationImages.clear();
+	if ( pOutput->acquireFence )
+		g_device.vk.DestroyFence( g_device.device(), pOutput->acquireFence, nullptr );
+	pOutput->acquireFence = VK_NULL_HANDLE;
 
 	g_device.vk.DestroySwapchainKHR( g_device.device(), pOutput->swapChain, nullptr );
 
@@ -3350,15 +3645,12 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 	outputImageflags.bSampled = true; // for pipewire blits
 	outputImageflags.bOutputImage = true;
 
-	pOutput->outputImages.resize(3); // extra image for partial composition.
-	pOutput->outputImagesPartialOverlay.resize(3);
+	const uint32_t uImageCount = GetBackend()->IsSessionBased() ? 3u : 5u;
 
-	pOutput->outputImages[0] = nullptr;
-	pOutput->outputImages[1] = nullptr;
-	pOutput->outputImages[2] = nullptr;
-	pOutput->outputImagesPartialOverlay[0] = nullptr;
-	pOutput->outputImagesPartialOverlay[1] = nullptr;
-	pOutput->outputImagesPartialOverlay[2] = nullptr;
+	pOutput->outputImages.clear();
+	pOutput->outputImagesPartialOverlay.clear();
+	pOutput->outputImages.resize( uImageCount );
+	pOutput->outputImagesPartialOverlay.resize( uImageCount );
 
 	uint32_t uDRMFormat = pOutput->uOutputFormat;
 
@@ -3368,59 +3660,34 @@ static bool vulkan_make_output_images( VulkanOutput_t *pOutput )
 	if ( g_uOutputRotation & 1u )
 		std::swap( uOutputWidth, uOutputHeight );
 
-	pOutput->outputImages[0] = new CVulkanTexture();
-	bool bSuccess = pOutput->outputImages[0]->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags );
-	if ( bSuccess != true )
+	for ( uint32_t i = 0; i < uImageCount; i++ )
 	{
-		vk_log.errorf( "failed to allocate buffer for KMS" );
-		return false;
-	}
-
-	pOutput->outputImages[1] = new CVulkanTexture();
-	bSuccess = pOutput->outputImages[1]->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags );
-	if ( bSuccess != true )
-	{
-		vk_log.errorf( "failed to allocate buffer for KMS" );
-		return false;
-	}
-
-	pOutput->outputImages[2] = new CVulkanTexture();
-	bSuccess = pOutput->outputImages[2]->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags );
-	if ( bSuccess != true )
-	{
-		vk_log.errorf( "failed to allocate buffer for KMS" );
-		return false;
+		pOutput->outputImages[i] = new CVulkanTexture();
+		if ( !pOutput->outputImages[i]->BInit( uOutputWidth, uOutputHeight, 1u, uDRMFormat, outputImageflags ) )
+		{
+			vk_log.errorf( "failed to allocate buffer for KMS" );
+			return false;
+		}
 	}
 
 	// Oh no.
 	pOutput->temporaryHackyBlankImage = vulkan_create_debug_blank_texture();
 
+	if ( !g_device.supportsNullDescriptor() && s_nullDescriptorFallback == nullptr )
+		s_nullDescriptorFallback = vulkan_create_flat_texture( 1, 1, 0, 0, 0, 0 );
+
 	if ( pOutput->uOutputFormatOverlay != VK_FORMAT_UNDEFINED && !kDisablePartialComposition )
 	{
 		uint32_t uPartialDRMFormat = pOutput->uOutputFormatOverlay;
 
-		pOutput->outputImagesPartialOverlay[0] = new CVulkanTexture();
-		bool bSuccess = pOutput->outputImagesPartialOverlay[0]->BInit( uOutputWidth, uOutputHeight, 1u, uPartialDRMFormat, outputImageflags, nullptr, 0, 0, pOutput->outputImages[0].get() );
-		if ( bSuccess != true )
+		for ( uint32_t i = 0; i < uImageCount; i++ )
 		{
-			vk_log.errorf( "failed to allocate buffer for KMS" );
-			return false;
-		}
-
-		pOutput->outputImagesPartialOverlay[1] = new CVulkanTexture();
-		bSuccess = pOutput->outputImagesPartialOverlay[1]->BInit( uOutputWidth, uOutputHeight, 1u, uPartialDRMFormat, outputImageflags, nullptr, 0, 0, pOutput->outputImages[1].get() );
-		if ( bSuccess != true )
-		{
-			vk_log.errorf( "failed to allocate buffer for KMS" );
-			return false;
-		}
-
-		pOutput->outputImagesPartialOverlay[2] = new CVulkanTexture();
-		bSuccess = pOutput->outputImagesPartialOverlay[2]->BInit( uOutputWidth, uOutputHeight, 1u, uPartialDRMFormat, outputImageflags, nullptr, 0, 0, pOutput->outputImages[2].get() );
-		if ( bSuccess != true )
-		{
-			vk_log.errorf( "failed to allocate buffer for KMS" );
-			return false;
+			pOutput->outputImagesPartialOverlay[i] = new CVulkanTexture();
+			if ( !pOutput->outputImagesPartialOverlay[i]->BInit( uOutputWidth, uOutputHeight, 1u, uPartialDRMFormat, outputImageflags, nullptr, 0, 0, pOutput->outputImages[i].get() ) )
+			{
+				vk_log.errorf( "failed to allocate buffer for KMS" );
+				return false;
+			}
 		}
 	}
 
@@ -3458,6 +3725,8 @@ bool vulkan_remake_output_images()
 	g_device.waitIdle();
 
 	pOutput->nOutImage = 0;
+	pOutput->nLastOutImage = 0;
+	pOutput->nDeferredOutImage = 0;
 
 	// Delete screenshot/capture textures to be remade if needed
 	for (auto& pScreenshotTexture : pOutput->pScreenshotTextures)
@@ -3467,6 +3736,7 @@ bool vulkan_remake_output_images()
 
 	if ( vulkan_defer_output_images() )
 	{
+		GetBackend()->GetPreferredOutputFormat( &pOutput->uOutputFormat, &pOutput->uOutputFormatOverlay );
 		pOutput->outputImages.clear();
 		pOutput->outputImagesPartialOverlay.clear();
 		pOutput->temporaryHackyBlankImage = vulkan_create_debug_blank_texture();
@@ -3662,7 +3932,7 @@ bool vulkan_init( VkInstance instance, VkSurfaceKHR surface )
 	if (!init_nis_data())
 		return false;
 
-	if ( GetBackend()->UsesVulkanSwapchain() )
+	if ( GetBackend()->UsesVulkanSwapchain() && g_device.supportsPresentWait() )
 	{
 		std::thread present_wait_thread( present_wait_thread_func );
 		present_wait_thread.detach();
@@ -4307,6 +4577,41 @@ namespace
 
 ReshadeEffectPipeline *g_pLastReshadeEffect = nullptr;
 
+static bool vulkan_output_image_held( uint32_t nImage )
+{
+	for ( const auto &pImage : { g_output.outputImages[ nImage ], g_output.outputImagesPartialOverlay[ nImage ] } )
+	{
+		if ( pImage != nullptr && pImage->GetBackendFb() != nullptr && pImage->GetBackendFb()->HeldByHost() )
+			return true;
+	}
+	return false;
+}
+
+static bool vulkan_output_image_scanout_pending( uint32_t nImage )
+{
+	for ( const auto &pImage : { g_output.outputImages[ nImage ], g_output.outputImagesPartialOverlay[ nImage ] } )
+	{
+		if ( pImage != nullptr && pImage->GetBackendFb() != nullptr && gamescope::DmabufScanoutPending( pImage->dmabuf().fd[0] ) )
+			return true;
+	}
+	return false;
+}
+
+static uint32_t vulkan_free_output_image( uint32_t nFirst )
+{
+	const gamescope::OutputImagePick pick = gamescope::PickOutputImage( g_output.outputImages.size(), nFirst,
+		g_output.nLastOutImage, g_output.nDeferredOutImage, vulkan_output_image_held, vulkan_output_image_scanout_pending );
+	if ( pick.scanoutPending )
+	{
+		for ( const auto &pImage : { g_output.outputImages[ pick.image ], g_output.outputImagesPartialOverlay[ pick.image ] } )
+		{
+			if ( pImage != nullptr && pImage->GetBackendFb() != nullptr )
+				gamescope::WaitDmabufScanout( pImage->dmabuf().fd[0], 100 );
+		}
+	}
+	return pick.image;
+}
+
 std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pPipewireTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride, bool increment, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer )
 {
 	EOTF outputTF = frameInfo->outputEncodingEOTF;
@@ -4345,6 +4650,9 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 
 	if ( !pOutputOverride && !vulkan_ensure_output_images() )
 		return std::nullopt;
+
+	if ( !pOutputOverride && !GetBackend()->UsesVulkanSwapchain() )
+		g_output.nOutImage = vulkan_free_output_image( g_output.nOutImage );
 
 	gamescope::Rc<CVulkanTexture> compositeImage;
 	if ( pOutputOverride )
@@ -4571,13 +4879,18 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
 		CompositeTimingEnd( cmdBuffer.get(), *oTimingSlot, pszKey, pszKeyPre, pszKeyPost );
 	}
 
+	if ( !pOutputOverride && g_output.copyToSwapchain )
+		cmdBuffer->copyImage( compositeImage, g_output.presentationImages[g_output.nOutImage] );
+
 	uint64_t sequence = g_device.submit(std::move(cmdBuffer));
 	if ( oTimingSlot )
 		g_CompositeTiming.pending.back().ulSeqNo = sequence;
 
 	if ( !GetBackend()->UsesVulkanSwapchain() && pOutputOverride == nullptr && increment )
 	{
-		g_output.nOutImage = ( g_output.nOutImage + 1 ) % 3;
+		g_output.nDeferredOutImage = g_output.nLastOutImage;
+		g_output.nLastOutImage = g_output.nOutImage;
+		g_output.nOutImage = ( g_output.nOutImage + 1 ) % g_output.outputImages.size();
 	}
 
 	return sequence;
@@ -4631,19 +4944,7 @@ bool vulkan_format_supports_features(VkFormat format, VkFormatFeatureFlags featu
 
 gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer )
 {
-	// Get previous image ( +2 )
-	// 1 2 3
-	//   |
-	// |
-	uint32_t nRegularImage = ( g_output.nOutImage + 2 ) % 3;
-
-	// Get previous previous image ( +1 )
-	// 1 2 3
-	//   |
-	//     |
-	uint32_t nDeferredImage = ( g_output.nOutImage + 1 ) % 3;
-
-	uint32_t nOutImage = defer ? nDeferredImage : nRegularImage;
+	uint32_t nOutImage = defer ? g_output.nDeferredOutImage : g_output.nLastOutImage;
 
 	if ( partial )
 	{
